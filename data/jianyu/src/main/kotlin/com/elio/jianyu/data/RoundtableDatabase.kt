@@ -1,6 +1,8 @@
 package com.elio.jianyu.data
 
 import com.elio.jianyu.domain.*
+import com.elio.jianyu.data.persistence.CREATE_LIFE_KNOWLEDGE_INDEX
+import com.elio.jianyu.data.persistence.CREATE_LIFE_KNOWLEDGE_TABLE
 
 import android.content.Context
 import androidx.room.Database
@@ -19,6 +21,7 @@ import kotlinx.coroutines.CoroutineScope
         com.elio.jianyu.data.persistence.ChatSession::class,
         com.elio.jianyu.data.persistence.ConversationSummaryCheckpoint::class,
         com.elio.jianyu.data.persistence.Message::class,
+        com.elio.jianyu.data.persistence.LifeKnowledgeTurn::class,
         com.elio.jianyu.data.persistence.CharacterGroup::class,
         com.elio.jianyu.data.persistence.IssueEntity::class,
         com.elio.jianyu.data.persistence.StageEntity::class,
@@ -54,7 +57,7 @@ import kotlinx.coroutines.CoroutineScope
         com.elio.jianyu.data.persistence.StageAdvancementMaterialEntity::class,
         com.elio.jianyu.data.persistence.StageAdvancementArtifactEntity::class,
     ],
-    version = 18,
+    version = 19,
     exportSchema = true,
 )
 @TypeConverters(
@@ -78,6 +81,7 @@ abstract class RoundtableDatabase : RoomDatabase() {
 
     abstract fun characterDao(): CharacterDao
     abstract fun chatDao(): ChatDao
+    internal abstract fun lifeKnowledgeTurnDao(): com.elio.jianyu.data.persistence.LifeKnowledgeTurnDao
     abstract fun characterGroupDao(): CharacterGroupDao
     abstract fun coreDomainDao(): CoreDomainDao
     abstract fun resourceLifecycleDao(): ResourceLifecycleDao
@@ -211,6 +215,13 @@ abstract class RoundtableDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_18_19: Migration = object : Migration(18, 19) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL(CREATE_LIFE_KNOWLEDGE_TABLE)
+                database.execSQL(CREATE_LIFE_KNOWLEDGE_INDEX)
+            }
+        }
+
         val ALL_MIGRATIONS: Array<Migration> = arrayOf(
             MIGRATION_1_2,
             MIGRATION_2_3,
@@ -229,6 +240,7 @@ abstract class RoundtableDatabase : RoomDatabase() {
             MIGRATION_15_16,
             MIGRATION_16_17,
             MIGRATION_17_18,
+            MIGRATION_18_19,
         )
 
         fun getDatabase(context: Context, scope: CoroutineScope): RoundtableDatabase {

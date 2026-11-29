@@ -3,6 +3,7 @@ package com.elio.jianyu.viewmodel
 import com.elio.jianyu.domain.*
 import com.elio.jianyu.execution.SearchMode
 import com.elio.jianyu.network.ApiKeySummary
+import com.elio.jianyu.network.AiModel
 import com.elio.jianyu.skill.knowledge.SkillKnowledgeSelection
 import kotlinx.coroutines.flow.StateFlow
 
@@ -17,6 +18,7 @@ interface ConversationSession {
     val currentParticipantIds: StateFlow<List<String>>
     val archivedSessionIds: StateFlow<Set<Long>>
     val currentMessages: StateFlow<List<Message>>
+    val currentLifeTurns: StateFlow<List<LifeDialogueTurn>>
     val isRoundtableRunning: StateFlow<Boolean>
     val retryableRoundtableState: StateFlow<RetryableRoundtableState?>
     val typingCharacterIds: StateFlow<Set<String>>
@@ -50,6 +52,8 @@ interface ConversationSession {
     fun addOrUpdateCharacter(character: Character)
     fun deleteCharacter(id: String)
     fun askQuestion(text: String, targetCharacterId: String? = null): Boolean
+    fun lifeAnswerModel(): AiModel?
+    suspend fun askLifeQuestion(question: LifeQuestion, knowledge: LifeKnowledge): Boolean
     fun generateSessionTitle(sessionId: Long, questionRunId: Long, firstQuestion: String)
     fun renameSession(sessionId: Long, newTitle: String)
     suspend fun exportConversation(sessionId: Long): String

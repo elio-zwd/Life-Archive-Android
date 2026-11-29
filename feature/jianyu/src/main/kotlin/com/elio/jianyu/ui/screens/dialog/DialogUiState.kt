@@ -2,6 +2,7 @@ package com.elio.jianyu.ui.screens.dialog
 
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
+import com.elio.jianyu.domain.LifeCitation
 
 /**
  * 见域「对话」页面不可变 UI 状态模型
@@ -30,6 +31,7 @@ data class DialogUiState(
     val drawerData: ConversationDrawerUiModel = ConversationDrawerUiModel(),
     val addSkillCatalog: AddSkillCatalogUiModel = AddSkillCatalogUiModel(),
     val isMoreMenuOpen: Boolean = false,
+    val lifeSelectionCount: Int = 0,
 ) {
     companion object {
         /**
@@ -310,6 +312,7 @@ sealed interface DialogMessageItem {
         val isStreaming: Boolean = false,
         val questionId: String? = null,
         val answerStatus: DialogAnswerStatus = DialogAnswerStatus.COMPLETED,
+        val lifeCitations: List<LifeCitation> = emptyList(),
     ) : DialogMessageItem
 }
 

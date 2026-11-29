@@ -64,6 +64,7 @@ class SharedAiRuntime internal constructor(
     override fun generate(request: AiRequest): Flow<AiEvent> = channelFlow {
         require(request.messages.isNotEmpty())
         val model = configuration.configuration.value.modelFor(request.useCase)
+        if (request.confirmedModel != null && model != request.confirmedModel) throw AiRequestException(AiFailure.MODEL_CHANGED)
         val pool = keys(model.provider)
         val binding = sessionBinding(request.id)
         val plan = pool.createAttemptPlan(binding)

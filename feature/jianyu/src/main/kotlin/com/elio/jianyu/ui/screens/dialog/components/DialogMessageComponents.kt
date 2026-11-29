@@ -277,6 +277,16 @@ fun SkillMessageCard(
                         }
                     }
 
+                    if (message.lifeCitations.isNotEmpty() && !message.isStreaming && message.text.isNotBlank()) {
+                        Column(Modifier.padding(horizontal = 12.dp)) {
+                            Text("本轮使用的 Life 资料", style = MaterialTheme.typography.labelMedium)
+                            message.lifeCitations.forEachIndexed { index, citation ->
+                                TextButton(onClick = { onEvent(DialogEvent.OpenLifeCitation(citation)) }) {
+                                    Text("[${index + 1}] ${citation.title}")
+                                }
+                            }
+                        }
+                    }
                     // 水平分割线
                     if (!message.isStreaming) {
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 1.dp)
@@ -298,35 +308,28 @@ fun SkillMessageCard(
                                 modifier = Modifier.weight(1f),
                             )
 
-                            VerticalDivider(
-                                color = MaterialTheme.colorScheme.outlineVariant,
-                                modifier = Modifier.height(18.dp),
-                            )
-
-                            // 保存为成果
-                            MessageActionButton(
-                                icon = DialogIcons.Bookmark,
-                                text = "保存为成果",
-                                onClick = {
-                                    onEvent(DialogEvent.SaveMessageAsArtifact(message.id))
-                                },
-                                modifier = Modifier.weight(1.25f),
-                            )
-
-                            VerticalDivider(
-                                color = MaterialTheme.colorScheme.outlineVariant,
-                                modifier = Modifier.height(18.dp),
-                            )
-
-                            // 更多
-                            MessageActionButton(
-                                icon = DialogIcons.MoreHoriz,
-                                text = "更多",
-                                onClick = {
-                                    onEvent(DialogEvent.ClickMessageMore(message.id))
-                                },
-                                modifier = Modifier.weight(1f),
-                            )
+                            if (message.id.toLongOrNull()?.let { it < 0 } != true) {
+                                VerticalDivider(
+                                    color = MaterialTheme.colorScheme.outlineVariant,
+                                    modifier = Modifier.height(18.dp),
+                                )
+                                MessageActionButton(
+                                    icon = DialogIcons.Bookmark,
+                                    text = "保存为成果",
+                                    onClick = { onEvent(DialogEvent.SaveMessageAsArtifact(message.id)) },
+                                    modifier = Modifier.weight(1.25f),
+                                )
+                                VerticalDivider(
+                                    color = MaterialTheme.colorScheme.outlineVariant,
+                                    modifier = Modifier.height(18.dp),
+                                )
+                                MessageActionButton(
+                                    icon = DialogIcons.MoreHoriz,
+                                    text = "更多",
+                                    onClick = { onEvent(DialogEvent.ClickMessageMore(message.id)) },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
                         }
                     }
                 }

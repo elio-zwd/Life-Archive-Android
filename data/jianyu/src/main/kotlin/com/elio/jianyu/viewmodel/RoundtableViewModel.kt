@@ -21,6 +21,9 @@ import com.elio.jianyu.domain.ContextSourceType
 import com.elio.jianyu.domain.CreateMaterialCommand
 import com.elio.jianyu.data.ConversationSessionPreferences
 import com.elio.jianyu.domain.JianyuRepository
+import com.elio.jianyu.domain.LifeKnowledge
+import com.elio.jianyu.domain.LifeDialogueTurn
+import com.elio.jianyu.domain.LifeQuestion
 import com.elio.jianyu.domain.Message
 import com.elio.jianyu.domain.MessageAnswerStatus
 import com.elio.jianyu.domain.Material
@@ -40,6 +43,7 @@ import com.elio.jianyu.network.GenerateContentRequest
 import com.elio.jianyu.network.Part
 import com.elio.jianyu.network.GeminiRestTransport
 import com.elio.jianyu.network.AiManager
+import com.elio.jianyu.network.AiModel
 import com.elio.jianyu.network.AiProvider
 import com.elio.jianyu.network.AiUseCase
 import com.elio.jianyu.network.DeepSeekTransport
@@ -66,6 +70,8 @@ import com.elio.jianyu.roundtable.DefaultDelayProvider
 import com.elio.jianyu.roundtable.OrchestrationResult
 import com.elio.jianyu.roundtable.ConversationTimeouts
 import com.elio.jianyu.network.recordConversationPhase
+import com.elio.lifearchive.data.ai.SharedAiRuntime
+import com.elio.lifearchive.domain.ai.AiRequestException
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.encodeToString
@@ -80,6 +86,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
@@ -184,6 +191,8 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
     private val database = appRuntime.database
     private val charRepo = com.elio.jianyu.data.CharacterRepository(database.characterDao())
     private val chatRepo = com.elio.jianyu.data.ChatRepository(database.chatDao(), application)
+    private val lifeTurnDao = database.lifeKnowledgeTurnDao()
+    private val lifeTurnRunner = LifeKnowledgeTurnRunner(lifeTurnDao, SharedAiRuntime.get(application))
     private val geminiConversationResponder = GeminiConversationResponder(application.applicationContext, database.chatDao())
     private val activeQuestionRunIds = ConcurrentHashMap<Long, Long>()
     private val groupRepo = com.elio.jianyu.data.CharacterGroupRepository(database.characterGroupDao())
@@ -200,6 +209,7 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
     private val startupPendingCleanupJob: Job = viewModelScope.launch(Dispatchers.IO) {
         try {
             chatRepo.markPendingInterrupted()
+            lifeTurnDao.markInterrupted()
         } catch (error: Exception) {
             PrivacySafeLogger.e("RoundtableViewModel", "Startup pending-message cleanup failed", error)
         }
@@ -237,6 +247,13 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
             } else {
                 flowOf(emptyList())
             }
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    override val currentLifeTurns: StateFlow<List<LifeDialogueTurn>> = _currentSessionId
+        .flatMapLatest { id ->
+            if (id == null) flowOf(emptyList()) else lifeTurnDao.observe(id).map { rows -> rows.map { it.toDialogueTurn() } }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -865,6 +882,54 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
             val userMsgs = allMsgs.filter { it.senderId == "user" }
             if (userMsgs.size == 1) generateSessionTitle(sessionId, questionRunId, text)
             updateRoundActionState(sessionId)
+        }
+        return true
+    }
+
+    override fun lifeAnswerModel(): AiModel? = AiManager.configuration(getApplication())
+        .configuration.value.modelFor(AiUseCase.ROUNDTABLE_ANSWER).takeIf { it.provider == AiProvider.GEMINI }
+
+    override suspend fun askLifeQuestion(question: LifeQuestion, knowledge: LifeKnowledge): Boolean {
+        fun stillCurrent(): Boolean = _currentSessionId.value == question.sessionId &&
+            question.characterId in _currentParticipantIds.value && lifeAnswerModel() == question.model
+        if (activeRoundtableJob?.isActive == true) {
+            _errorMessage.value = "对话回复正在生成，请稍候或先停止。"
+            return false
+        }
+        if (!question.withinBudget() || !stillCurrent()) {
+            _errorMessage.value = "本轮问题、角色或模型已变化，或片段超出限制，请重新确认。"
+            return false
+        }
+        startupPendingCleanupJob.join()
+        val character = try {
+            charRepo.allCharacters.first().firstOrNull { it.id == question.characterId }
+                ?.takeIf { knowledge.validate(question.excerpts) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            _errorMessage.value = "暂时无法复核 Life 资料，请稍后重试。"
+            return false
+        }
+        if (character == null || !stillCurrent()) {
+            _errorMessage.value = "所选角色或 Life 资料已变化，请重新选择片段。"
+            return false
+        }
+        if (activeRoundtableJob?.isActive == true) return false
+        launchRoundtableJob {
+            _isRoundtableRunning.value = true
+            _retryableRoundtableState.value = null
+            try {
+                lifeTurnRunner.send(question, character)
+            } catch (cancelled: CancellationException) {
+                _errorMessage.value = "已停止本轮生成。"
+                throw cancelled
+            } catch (failure: AiRequestException) {
+                _errorMessage.value = failure.message
+            } catch (_: Exception) {
+                _errorMessage.value = "本轮使用 Life 资料的回答未完成，可重新选取片段发送。"
+            } finally {
+                _isRoundtableRunning.value = false
+            }
         }
         return true
     }

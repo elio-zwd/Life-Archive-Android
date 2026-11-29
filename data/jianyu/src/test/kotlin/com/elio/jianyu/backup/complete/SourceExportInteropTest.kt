@@ -2,7 +2,9 @@ package com.elio.jianyu.backup.complete
 
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
+import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.elio.jianyu.data.RoundtableDatabase
 import java.io.File
 import java.nio.file.Files
 import org.junit.Assert.*
@@ -23,6 +25,7 @@ class SourceExportInteropTest {
         }
         CompleteDatabase.initialize(context)
         assertEquals("com.elio.jianyu", manifest.sourcePackage)
+        assertEquals(18, manifest.roomVersion)
         assertEquals(1L, manifest.rows["messages"])
         CompleteDatabase.inspect(File(directory, "database.sqlite"), manifest.rows)
         CompleteDatabase.requireIdle(File(directory, "database.sqlite"))
@@ -43,6 +46,15 @@ class SourceExportInteropTest {
                 assertTrue(rows.moveToFirst()); assertEquals("完整自定义提示词", rows.getString(0))
             }
         }
+        val file = File(directory, "database.sqlite")
+        val migrated = Room.databaseBuilder(context, RoundtableDatabase::class.java, file.absolutePath)
+            .addMigrations(*RoundtableDatabase.ALL_MIGRATIONS).build()
+        try {
+            assertEquals(19, migrated.openHelper.writableDatabase.version)
+        } finally {
+            migrated.close()
+        }
+        CompleteDatabase.inspect(file, manifest.rows + ("life_knowledge_turns" to 0L), expectedVersion = 19)
         assertEquals("用户原文件", File(directory, "content/user-profile/keep.txt").readText())
     }
 }

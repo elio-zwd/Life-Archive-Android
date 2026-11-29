@@ -15,7 +15,13 @@ import org.json.JSONObject
 /** 完整格式与旧有限 .jybak 分开识别；所有明文只存在于调用者拥有的 noBackup 暂存。 */
 internal object CompleteArchiveCodec {
     const val EXTENSION = ".jyfull"
-    const val SCHEMA = "3b63f950997a41754eb5aa792a99bd8f"
+    const val LEGACY_ROOM_VERSION = 18
+    const val ROOM_VERSION = 19
+    fun schema(version: Int): String = when (version) {
+        LEGACY_ROOM_VERSION -> "3b63f950997a41754eb5aa792a99bd8f"
+        ROOM_VERSION -> "eb7871438d9f71cf6a636db52b0ed524"
+        else -> throw IllegalArgumentException("不支持的见域数据库版本")
+    }
     const val MAX_FILES = 20000
     const val MAX_FILE_BYTES = 2L * 1024 * 1024 * 1024
     const val MAX_TOTAL_BYTES = 8L * 1024 * 1024 * 1024
@@ -30,9 +36,10 @@ internal object CompleteArchiveCodec {
         val rows: Map<String, Long>,
         val files: List<Item>,
         val notes: List<String> = emptyList(),
+        val roomVersion: Int = ROOM_VERSION,
     ) {
         fun json(): String = JSONObject().put("format", "jianyu-full").put("version", 1)
-            .put("roomVersion", 18).put("schema", SCHEMA).put("sourcePackage", sourcePackage)
+            .put("roomVersion", roomVersion).put("schema", schema(roomVersion)).put("sourcePackage", sourcePackage)
             .put("sourceVersion", sourceVersion).put("createdAt", createdAt).put("rows", JSONObject(rows))
             .put("files", JSONArray(files.map { JSONObject().put("path", it.path).put("size", it.size).put("sha256", it.sha256) }))
             .put("notes", JSONArray(notes)).put("excluded", JSONArray(listOf("credentials", "shared-ai-configuration", "pet-domain", "device-keystore", "diagnostics", "derived-cache", "device-snapshots", "host-position"))).toString()
@@ -125,14 +132,15 @@ internal object CompleteArchiveCodec {
 
     fun parse(raw: String): Manifest {
         val value = JSONObject(raw)
-        require(value.getString("format") == "jianyu-full" && value.getInt("version") == 1 && value.getInt("roomVersion") == 18 && value.getString("schema") == SCHEMA) { "不支持的见域完整备份版本或 Schema" }
+        val roomVersion = value.getInt("roomVersion")
+        require(value.getString("format") == "jianyu-full" && value.getInt("version") == 1 && value.getString("schema") == schema(roomVersion)) { "不支持的见域完整备份版本或 Schema" }
         val rows = value.getJSONObject("rows").let { entries -> entries.keys().asSequence().associateWith { entries.getLong(it) } }
         val files = value.getJSONArray("files").let { array ->
             require(array.length() <= MAX_FILES)
             (0 until array.length()).map { array.getJSONObject(it).let { item -> Item(item.getString("path"), item.getLong("size"), item.getString("sha256")) } }
         }
         val notes = value.optJSONArray("notes")?.let { array -> (0 until array.length()).map { array.getString(it) } }.orEmpty()
-        return Manifest(value.getString("sourcePackage"), value.getString("sourceVersion"), value.getLong("createdAt"), rows, files, notes)
+        return Manifest(value.getString("sourcePackage"), value.getString("sourceVersion"), value.getLong("createdAt"), rows, files, notes, roomVersion)
     }
 
     fun ownedFile(directory: File, path: String): File {
@@ -156,7 +164,7 @@ internal object CompleteArchiveCodec {
 
     private fun validate(manifest: Manifest) {
         require(manifest.sourcePackage in setOf("com.elio.jianyu", "com.elio.lifearchive")) { "不支持的来源应用" }
-        require(manifest.rows.size == 38 && manifest.rows.all { it.key.matches(Regex("[a-z_]+")) && it.value >= 0 }) { "数据库清单不完整" }
+        require(manifest.rows.keys == CompleteDatabase.tablesFor(manifest.roomVersion) && manifest.rows.values.all { it >= 0 }) { "数据库清单不完整" }
         require(manifest.files.size in 2..MAX_FILES && manifest.files.map(Item::path).toSet().size == manifest.files.size) { "文件清单重复或过大" }
         require(manifest.files.any { it.path == "database.sqlite" } && manifest.files.any { it.path == "settings.json" }) { "缺少数据库或设置" }
         var total = 0L

@@ -54,6 +54,7 @@ class NotesStorage private constructor(
     private val journal = File(root, "operations/save.json")
     private val batchJournal = File(root, "operations/batch.json")
     private val changes = MutableStateFlow(0L)
+    @Volatile private var knowledgeEpoch = 0L
     private val activityProgress = MutableStateFlow<LibraryProgress?>(null)
     private data class CachedAnalysis(
         val analysis: com.elio.lifearchive.core.document.DocumentAnalysis,
@@ -474,12 +475,25 @@ class NotesStorage private constructor(
             return commit(record, document, null)
         }
 
-        override suspend fun read(id: NoteId): NoteResult<NoteSnapshot> = access {
-            val record = state.notes().find(id.value) ?: return@access NoteResult.NotFound
-            if (record.deleted != null) return@access NoteResult.NotFound
+        private suspend fun readActiveSnapshot(id: NoteId): NoteSnapshot? {
+            val record = state.notes().find(id.value) ?: return null
+            if (record.deleted != null) return null
             val bytes = safeFile(documents, LibraryPath(record.path)).readBytes()
             check(digest(bytes) == record.hash) { "正文与提交记录不一致，拒绝静默覆盖" }
-            NoteResult.Success(NoteSnapshot(record.summary(), RawDocument.fromUtf8(bytes)))
+            return NoteSnapshot(record.summary(), RawDocument.fromUtf8(bytes))
+        }
+
+        override suspend fun read(id: NoteId): NoteResult<NoteSnapshot> = access {
+            readActiveSnapshot(id)?.let { NoteResult.Success(it) } ?: NoteResult.NotFound
+        }
+
+        override val knowledgeEpoch: Long get() = this@NotesStorage.knowledgeEpoch
+
+        override suspend fun readKnowledgeNotes(ids: Set<NoteId>): Map<NoteId, NoteSnapshot> {
+            val result = access {
+                NoteResult.Success(ids.mapNotNull { id -> readActiveSnapshot(id)?.let { id to it } }.toMap())
+            }
+            return (result as? NoteResult.Success)?.value.orEmpty()
         }
 
         override suspend fun save(id: NoteId, expected: DocumentVersion, document: RawDocument, acknowledgedDraftRevision: Long?): NoteResult<NoteSnapshot> = access {
@@ -1527,6 +1541,7 @@ class NotesStorage private constructor(
 
         override suspend fun restore(directory: File) {
             validate(directory)
+            knowledgeEpoch++
             // 引擎已持久保存旧快照；中途退出后会重新完整恢复旧快照。
             for (name in listOf("documents", "attachments", "drafts", "trash")) {
                 val target = File(root, name)

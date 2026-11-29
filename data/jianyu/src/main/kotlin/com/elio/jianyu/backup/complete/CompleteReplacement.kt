@@ -31,7 +31,7 @@ internal class CompleteReplacement(private val target: CompleteTarget, private v
 
     fun begin(staging: File, manifest: CompleteArchiveCodec.Manifest) {
         check(!exists(journal)) { "存在未完成的见域恢复记录" }
-        require(manifest.rows.keys == CompleteDatabase.tables)
+        require(manifest.rows.keys == CompleteDatabase.tablesFor(manifest.roomVersion))
         require(staging.canonicalFile.toPath().startsWith(root.toPath()) && staging.canonicalFile != active.canonicalFile)
         check(target.database.isFile)
         root.mkdirs()

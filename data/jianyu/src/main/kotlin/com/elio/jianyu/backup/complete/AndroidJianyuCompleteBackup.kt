@@ -72,7 +72,7 @@ internal class AndroidJianyuCompleteBackup private constructor(context: Context)
                     requireNotNull(app.contentResolver.openInputStream(Uri.parse(uri))) { "无法读取备份文件" }.use { input -> CompleteArchiveCodec.read(input, password, staging) }
                 }
                 CompleteDatabase.initialize(app)
-                CompleteDatabase.inspect(File(staging, "database.sqlite"), manifest.rows)
+                CompleteDatabase.inspect(File(staging, "database.sqlite"), manifest.rows, manifest.roomVersion)
                 CompleteDatabase.requireIdle(File(staging, "database.sqlite"))
                 CompleteDatabase.verifyFiles(staging, false)
                 CompleteSettings.validate(readSettings(staging))
@@ -177,7 +177,10 @@ internal class AndroidJianyuCompleteBackup private constructor(context: Context)
                     catch (error: Throwable) { replacement.recover(); throw error }
                 },
                 afterReopen = {
-                    CompleteDatabase.inspect(target.database, incoming.manifest.rows)
+                    val restoredRows = if (incoming.manifest.roomVersion == CompleteArchiveCodec.LEGACY_ROOM_VERSION) {
+                        incoming.manifest.rows + ("life_knowledge_turns" to 0L)
+                    } else incoming.manifest.rows
+                    CompleteDatabase.inspect(target.database, restoredRows, CompleteArchiveCodec.ROOM_VERSION)
                     verifyRestoredFiles(incoming.manifest)
                     check(CompleteSettings.capture(target.preferences) == CompleteSettings.restoredSnapshot(readSettings(incoming.directory))) { "恢复后的见域设置核对失败" }
                     AppPreferences.initialize(app)
@@ -270,7 +273,7 @@ internal class AndroidJianyuCompleteBackup private constructor(context: Context)
         val verification = staging("verify")
         try {
             input.use { check(CompleteArchiveCodec.read(it, password, verification) == expected) { "备份回读清单不一致" } }
-            CompleteDatabase.inspect(File(verification, "database.sqlite"), expected.rows)
+            CompleteDatabase.inspect(File(verification, "database.sqlite"), expected.rows, expected.roomVersion)
             CompleteDatabase.verifyFiles(verification, false)
             CompleteSettings.validate(readSettings(verification))
         } finally { deleteOwned(verification) }

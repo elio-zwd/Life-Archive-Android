@@ -5,6 +5,10 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import com.elio.lifearchive.core.designsystem.colors
 import com.elio.lifearchive.core.document.RawDocument
 import com.elio.lifearchive.domain.notes.NoteResult
+import com.elio.jianyu.domain.LifeKnowledgeQuery
+import com.elio.jianyu.domain.LifeKnowledgeResult
+import com.elio.jianyu.domain.OpenLifeNote
+import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -76,6 +80,75 @@ class BusinessHostUiTest {
         focusWindow()
         switchTo("JIANYU")
         compose.onNodeWithTag("chat_input").assertTextContains("保留这段未发送的输入", substring = true)
+    }
+
+    @Test fun lifePreview() {
+        compose.waitUntil(30_000) { compose.onAllNodesWithTag("new-note").fetchSemanticsNodes().isNotEmpty() }
+        val result = runBlocking {
+            compose.activity.notes.create("学习研究/个人笔记/片段验收.md",
+                RawDocument("---\r\nunknown: 不发送的属性\r\n---\r\n# 合成片段\r\n\r\n选取这段资料正文。 ![[不要传输附件.png]]"))
+        }
+        check(result is NoteResult.Committed)
+        focusWindow()
+        switchTo("JIANYU")
+        compose.waitUntil(30_000) { compose.onAllNodesWithTag("chat_input").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("chat_input").performTextInput("只问本轮的问题")
+        compose.onNodeWithContentDescription("添加功能").performClick()
+        compose.onNodeWithText("选择资料").performClick()
+        compose.waitUntil(15_000) { compose.onAllNodesWithText("Life 笔记").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Life 笔记").performClick()
+        compose.onNodeWithText("搜索标题或正文").performTextInput("选取这段资料")
+        compose.waitUntil(15_000) { compose.onAllNodesWithText("合成片段").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("合成片段").performClick()
+        compose.onNodeWithText("选入本轮").performClick()
+        compose.waitUntil(15_000) { compose.onAllNodesWithText("完成选择").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("完成选择").performClick()
+        compose.onNodeWithContentDescription("发送").performClick()
+        compose.onNodeWithText("确认发送 Life 资料").assertIsDisplayed()
+        compose.onNodeWithText("模型 · Gemini", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("选取这段资料正文。").assertIsDisplayed()
+        compose.onNodeWithText("不发送的属性", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("不要传输附件", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("返回").performClick()
+        compose.onNodeWithTag("chat_input").assertTextContains("只问本轮的问题", substring = true)
+        // 沙箱没有 Key。通过实际发送入口走到独立回合的失败状态，避免依赖真实服务。
+        compose.onNodeWithContentDescription("发送").performClick()
+        compose.onNodeWithText("确认并发送").performClick()
+        compose.waitUntil(15_000) { compose.onAllNodesWithText("生成失败").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("dialog_message_list").performScrollToNode(hasText("只问本轮的问题"))
+        compose.onNodeWithText("只问本轮的问题").assertIsDisplayed()
+    }
+
+    @Test fun lifeCitation() {
+        compose.waitUntil(30_000) { compose.onAllNodesWithTag("new-note").fetchSemanticsNodes().isNotEmpty() }
+        val notes = compose.activity.notes
+        val library = compose.activity.library
+        val backup = compose.activity.backup
+        runBlocking {
+            val raw = "# 合成引用\n\n独有的原文片段。"
+            val note = (notes.create("引用测试.md", RawDocument(raw)) as NoteResult.Committed).value
+            val opened = mutableListOf<NoteDestination>()
+            val adapter = LifeKnowledgeAdapter(library, notes) { opened.add(it) }
+            val hit = (adapter.search(LifeKnowledgeQuery("独有的原文")) as LifeKnowledgeResult.Found).hits.single()
+            val preview = checkNotNull(adapter.excerpt(hit))
+            assertTrue(adapter.validate(listOf(preview)))
+            val savedBackup = ByteArrayOutputStream()
+            backup.export(savedBackup)
+            backup.commit(backup.prepare(savedBackup.toByteArray().inputStream()))
+            assertFalse("相同版本的笔记库恢复后也要重新确认", adapter.validate(listOf(preview)))
+            val afterRestore = checkNotNull(adapter.excerpt(hit))
+            assertTrue(adapter.validate(listOf(afterRestore)))
+            val movedRaw = "# 新增段落\n\n本段用于改变位置。\n\n" + raw
+            val moved = (notes.save(note.summary.id, note.summary.version, RawDocument(movedRaw)) as NoteResult.Committed).value
+            assertFalse(adapter.validate(listOf(afterRestore)))
+            assertTrue(adapter.open(preview.citation) == OpenLifeNote.OPENED)
+            val navigation = opened.single()
+            assertTrue(navigation.id == note.summary.id.value)
+            assertTrue(navigation.offset == movedRaw.indexOf("独有的原文片段"))
+            assertTrue(navigation.expectedVersion == moved.summary.version.value)
+            library.trash(moved.summary.id, moved.summary.version)
+            assertTrue(adapter.open(preview.citation) == OpenLifeNote.MISSING)
+        }
     }
 
     private fun focusWindow() {

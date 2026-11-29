@@ -49,6 +49,19 @@ data: {"candidates":[{"content":{"parts":[{"text":"好"}]},"finishReason":"STOP"
         val events = runtime.generate(request()).toList()
         assertEquals(listOf(AiEvent.Text("你"), AiEvent.Text("你好"), AiEvent.Complete("你好")), events)
     }
+    @Test fun changedConfirmedModelStopsBeforeAnyNetworkCall() = runBlocking {
+        var calls = 0
+        val runtime = runtime("") { calls++ }
+        runtime.configuration.selectModel(AiUseCase.ROUNDTABLE_ANSWER, AiModel.GEMINI_25_FLASH)
+        val confirmed = request().copy(useCase = AiUseCase.ROUNDTABLE_ANSWER, confirmedModel = AiModel.GEMINI_35_FLASH)
+        try {
+            runtime.generate(confirmed).toList()
+            fail("模型已变时必须重新确认")
+        } catch (error: AiRequestException) {
+            assertEquals(AiFailure.MODEL_CHANGED, error.failure)
+        }
+        assertEquals(0, calls)
+    }
     @Test fun truncatedDeepSeekResponseIsNotCompletedOrAutomaticallyDuplicated() = runBlocking {
         var calls = 0
         val runtime = runtime("""data: {"choices":[{"delta":{"content":"未完成"}}]}

@@ -1,5 +1,8 @@
 package com.elio.jianyu.domain
 
+import com.elio.jianyu.network.AiModel
+import kotlinx.serialization.Serializable
+
 enum class LifeNoteKind { PERSONAL, VIDEO }
 
 data class LifeKnowledgeQuery(
@@ -31,8 +34,43 @@ sealed interface LifeKnowledgeResult {
 
 enum class OpenLifeNote { OPENED, MISSING, UNAVAILABLE }
 
-/** 见域只接收本地检索结果和原文导航能力，不持有笔记存储。 */
+/** 只随见域对话保存引用元数据，原片段在手机内按轮读取。 */
+@Serializable
+data class LifeCitation(
+    val noteId: String,
+    val version: String,
+    val title: String,
+    val start: Int,
+    val end: Int,
+    val hash: String,
+)
+
+data class LifeExcerpt(val citation: LifeCitation, val text: String, val libraryEpoch: Long)
+
+data class LifeDialogueTurn(val question: Message, val answer: Message, val citations: List<LifeCitation>)
+
+data class LifeQuestion(
+    val sessionId: Long,
+    val characterId: String,
+    val model: AiModel,
+    val question: String,
+    val excerpts: List<LifeExcerpt>,
+) {
+    fun withinBudget(): Boolean = question.isNotBlank() && excerpts.withinLifeExcerptBudget() &&
+        question.length + excerpts.sumOf { it.text.length + it.citation.title.length + 16 } <= 24_000
+}
+
+fun List<LifeExcerpt>.withinLifeExcerptBudget(): Boolean = size in 1..6 &&
+    map { it.citation.noteId }.distinct().size <= 4 &&
+    map { it.citation }.distinct().size == size &&
+    all { it.text.isNotBlank() && it.text.length <= 500 } &&
+    sumOf { it.text.length } <= 2400
+
+/** Life 持有正文，见域通过此接口获取和复核本轮片段。 */
 interface LifeKnowledge {
     suspend fun search(query: LifeKnowledgeQuery): LifeKnowledgeResult
     suspend fun open(hit: LifeKnowledgeHit): OpenLifeNote
+    suspend fun excerpt(hit: LifeKnowledgeHit): LifeExcerpt?
+    suspend fun validate(excerpts: List<LifeExcerpt>): Boolean
+    suspend fun open(citation: LifeCitation): OpenLifeNote
 }

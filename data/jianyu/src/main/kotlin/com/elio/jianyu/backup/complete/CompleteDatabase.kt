@@ -3,6 +3,10 @@ package com.elio.jianyu.backup.complete
 import android.database.sqlite.SQLiteDatabase
 import android.content.Context
 import android.database.Cursor
+import com.elio.jianyu.data.persistence.CREATE_LIFE_KNOWLEDGE_INDEX
+import com.elio.jianyu.data.persistence.CREATE_LIFE_KNOWLEDGE_TABLE
+import com.elio.jianyu.data.persistence.LIFE_KNOWLEDGE_INDEX
+import com.elio.jianyu.data.persistence.LIFE_KNOWLEDGE_TABLE
 import java.io.File
 import java.io.FileOutputStream
 import org.json.JSONObject
@@ -14,7 +18,7 @@ internal object CompleteDatabase {
     fun initialize(context: Context) = initializeSchema(context.assets.open("jianyu-transfer/schema-v18.json").bufferedReader().use { it.readText() })
     fun initializeSchema(raw: String) {
         val schema = JSONObject(raw).getJSONObject("database")
-        require(schema.getString("identityHash") == CompleteArchiveCodec.SCHEMA && schema.getInt("version") == 18)
+        require(schema.getString("identityHash") == CompleteArchiveCodec.schema(18) && schema.getInt("version") == 18)
         val expected = linkedMapOf<String, String>()
         val entities = schema.getJSONArray("entities")
         for (index in 0 until entities.length()) {
@@ -30,7 +34,7 @@ internal object CompleteDatabase {
         expectedDefinitions = expected
     }
     const val AUDIO_TOKEN = "jyfull:content/"
-    val tables = setOf(
+    private val legacyTables = setOf(
         "characters", "chat_sessions", "conversation_summary_checkpoints", "messages", "character_groups",
         "issues", "stages", "execution_runs", "execution_participant_snapshots", "execution_participant_states", "execution_run_budgets",
         "material_references", "material_usage_snapshots", "personal_context_entries", "personal_context_usage_snapshots", "skill_knowledge_usage_snapshots",
@@ -38,17 +42,29 @@ internal object CompleteDatabase {
         "audio_assets", "official_skill_combinations", "official_skill_combination_members", "issue_lifecycle", "issue_archive_events", "issue_resume_events", "issue_relations", "issue_purge_operations",
         "cross_discussion_sessions", "execution_message_usage_snapshots", "stage_advancements", "stage_advancement_measures", "stage_advancement_skill_members", "stage_advancement_materials", "stage_advancement_artifacts",
     )
+    val tables = legacyTables + LIFE_KNOWLEDGE_TABLE
+    fun tablesFor(version: Int): Set<String> = when (version) {
+        CompleteArchiveCodec.LEGACY_ROOM_VERSION -> legacyTables
+        CompleteArchiveCodec.ROOM_VERSION -> tables
+        else -> throw IllegalArgumentException("不支持的见域数据库版本")
+    }
 
-    fun inspect(file: File, expected: Map<String, Long>? = null): Map<String, Long> = open(file, false).use { database ->
-        require(database.version == 18) { "目前只支持见域 Room v18 完整格式" }
-        require(database.rawQuery("SELECT identity_hash FROM room_master_table WHERE id=42", null).use { it.moveToFirst() && it.getString(0) == CompleteArchiveCodec.SCHEMA }) { "见域数据库 Schema 不匹配" }
+    fun inspect(file: File, expected: Map<String, Long>? = null, expectedVersion: Int? = null): Map<String, Long> = open(file, false).use { database ->
+        val version = database.version
+        val versionTables = tablesFor(version)
+        require(expectedVersion == null || version == expectedVersion) { "见域数据库版本与清单不符" }
+        require(database.rawQuery("SELECT identity_hash FROM room_master_table WHERE id=42", null).use { it.moveToFirst() && it.getString(0) == CompleteArchiveCodec.schema(version) }) { "见域数据库 Schema 不匹配" }
         require(database.rawQuery("PRAGMA integrity_check", null).use { it.moveToFirst() && it.getString(0) == "ok" && !it.moveToNext() }) { "见域数据库完整性检查失败" }
         require(database.rawQuery("PRAGMA foreign_key_check", null).use { !it.moveToFirst() }) { "见域数据库存在断裂关联" }
         val actual = database.rawQuery("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", null).use { cursor ->
             buildSet { while (cursor.moveToNext()) add(cursor.getString(0)) } - setOf("android_metadata", "room_master_table")
         }
-        require(actual == tables) { "见域数据库包含未支持或缺少的业务表" }
-        val expectedSql = checkNotNull(expectedDefinitions) { "完整备份结构清单尚未装配" }
+        require(actual == versionTables) { "见域数据库包含未支持或缺少的业务表" }
+        val legacySql = checkNotNull(expectedDefinitions) { "完整备份结构清单尚未装配" }
+        val expectedSql = if (version == CompleteArchiveCodec.ROOM_VERSION) legacySql + mapOf(
+            LIFE_KNOWLEDGE_TABLE to normalizeSql(CREATE_LIFE_KNOWLEDGE_TABLE),
+            LIFE_KNOWLEDGE_INDEX to normalizeSql(CREATE_LIFE_KNOWLEDGE_INDEX),
+        ) else legacySql
         val actualSql = linkedMapOf<String, String>()
         database.rawQuery("SELECT type,name,sql FROM sqlite_master WHERE type IN ('table','index','view','trigger')", null).use { cursor ->
             while (cursor.moveToNext()) {
@@ -58,14 +74,17 @@ internal object CompleteDatabase {
                 actualSql[name] = normalizeSql(cursor.getString(2))
             }
         }
-        require(actualSql == expectedSql) { "见域数据库的实际表／索引结构与 v18 不一致" }
-        val rows = tables.sorted().associateWith { table -> count(database, "SELECT COUNT(*) FROM `$table`") }
+        require(actualSql == expectedSql) { "见域数据库的实际表／索引结构与 v$version 不一致" }
+        val rows = versionTables.sorted().associateWith { table -> count(database, "SELECT COUNT(*) FROM `$table`") }
         require(expected == null || rows == expected) { "见域记录数量与清单不一致" }
         rows
     }
 
     /** 即使后台任务已释放，也拒绝把尚未确认完成的工作当成完整数据导出。 */
     fun requireIdle(file: File) = open(file, false).use { database ->
+        if (database.version == CompleteArchiveCodec.ROOM_VERSION) {
+            require(count(database, "SELECT COUNT(*) FROM life_knowledge_turns WHERE status='GENERATING'") == 0L) { "请先停止使用 Life 资料的回答" }
+        }
         require(count(database, "SELECT COUNT(*) FROM messages WHERE isPending=1") == 0L) { "请先停止正在生成的回答" }
         require(count(database, "SELECT COUNT(*) FROM audio_assets WHERE fileState='pending'") == 0L) { "请先完成或停止音频生成" }
         require(count(database, "SELECT COUNT(*) FROM execution_runs WHERE status='running'") == 0L) { "请先停止执行任务" }
@@ -77,6 +96,11 @@ internal object CompleteDatabase {
         val databaseFile = File(directory, "database.sqlite")
         val notes = mutableListOf<String>()
         open(databaseFile, true).use { database ->
+            if (database.version == CompleteArchiveCodec.ROOM_VERSION &&
+                count(database, "SELECT COUNT(*) FROM life_knowledge_turns") > 0L
+            ) {
+                notes += "包含使用 Life 资料的对话与来源位置。回答本身可能引用 Life 原文。"
+            }
             database.beginTransaction()
             try {
                 database.rawQuery("SELECT id,audioFilePath FROM messages WHERE audioFilePath IS NOT NULL AND audioFilePath<>''", null).use { cursor ->
@@ -156,7 +180,7 @@ internal object CompleteDatabase {
     }
 
     fun isEmpty(file: File): Boolean = open(file, false).use { database ->
-        val userTables = tables - setOf("characters", "character_groups")
+        val userTables = tablesFor(database.version) - setOf("characters", "character_groups")
         userTables.all { count(database, "SELECT COUNT(*) FROM `$it`") == 0L } &&
             count(database, "SELECT COUNT(*) FROM characters WHERE systemPrompt<>''") == 0L &&
             count(database, "SELECT COUNT(*) FROM character_groups WHERE isPreset=0") == 0L
@@ -172,7 +196,7 @@ internal object CompleteDatabase {
         SQLiteDatabase.openDatabase(file.absolutePath, null, SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.ENABLE_WRITE_AHEAD_LOGGING or SQLiteDatabase.NO_LOCALIZED_COLLATORS).use { database ->
             database.beginTransactionNonExclusive()
             try {
-                for (table in tables.sorted()) {
+                for (table in tablesFor(database.version).sorted()) {
                     text(table)
                     val columns = database.rawQuery("PRAGMA table_info(`$table`)", null).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.getString(1)) } }
                     val order = columns.joinToString(",") { "`$it`" }

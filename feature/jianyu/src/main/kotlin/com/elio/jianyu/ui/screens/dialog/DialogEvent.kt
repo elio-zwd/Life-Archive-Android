@@ -1,9 +1,13 @@
 package com.elio.jianyu.ui.screens.dialog
 
+import com.elio.jianyu.domain.LifeCitation
+
 /**
  * 见域「对话」页面用户交互事件定义（全部预留）
  */
 sealed interface DialogEvent {
+    object ClearLifeSelection : DialogEvent
+    data class OpenLifeCitation(val citation: LifeCitation) : DialogEvent
     // 抽屉与浮层控制
     data class SetDrawerOpen(val open: Boolean) : DialogEvent
     data class SetOverlay(val overlay: DialogOverlayType) : DialogEvent

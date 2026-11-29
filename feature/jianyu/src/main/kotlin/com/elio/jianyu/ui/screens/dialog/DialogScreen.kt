@@ -37,6 +37,8 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 import com.elio.jianyu.ui.automation.JianyuAutomationTags
 import com.elio.jianyu.ui.screens.dialog.components.DialogComposer
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.Text
 import com.elio.jianyu.ui.screens.dialog.components.AnswerPager
 import com.elio.jianyu.ui.screens.dialog.components.AnswerPagerControls
 import com.elio.jianyu.ui.screens.dialog.components.DialogTopBar
@@ -210,6 +212,11 @@ fun DialogScreen(
                         .background(DialogTokens.PageBackground)
                         .imePadding(),
                 ) {
+                    if (uiState.lifeSelectionCount > 0) {
+                        TextButton(onClick = { onEvent(DialogEvent.ClearLifeSelection) }) {
+                            Text("已选 ${uiState.lifeSelectionCount} 个 Life 片段 · 清除")
+                        }
+                    }
                     // 3. 对话编辑器与联网状态 Chip
                     DialogComposer(
                         composerState = uiState.composerState,

@@ -29,7 +29,7 @@
 2. [第二期：单 App 整合与共用 Markdown](docs/plans/phase-2-ai-and-shared-capabilities.md)：双入口、生产消息共用渲染、完整 `.jyfull` 迁入及独立备份恢复已接入，小米 14 Ultra 真机验证已由用户确认。电脑证据和开发包见[数据闭环交接](docs/engineering/phase-2-complete-backup-handoff.md)。Life 文档接入与统一备份归第五期。
 3. [第三期：简化双向同步](docs/plans/phase-3-computer-obsidian.md)：先实施局域网手动双向同步、YAML ID、改名移动及 AI 修改前备份；实现、检查和产物见[三期交接](docs/engineering/phase-3-sync-handoff.md)，随后由用户[真机验证](docs/testing/phase-3-manual-acceptance.md)。
 4. 第四期优化：[电脑端阅读与 Git 修改差异](docs/plans/phase-4-pc-reading.md)已接入源码浏览器版，资料基线状态见[四期 PC 交接](docs/engineering/phase-4-pc-reading-handoff.md)。[笔记分类与整理制度](docs/plans/phase-4-note-organization.md)支持主题／类型归档、三级标签、批量预览和真实内容时间，真机结果单独记录。
-5. [第五期：知识库、资料联动与整 App 备份](docs/plans/phase-5-knowledge-base.md)：开发已启动。见域对话「添加功能 → 选择资料 → Life 笔记」已接入本地搜索、预览及原文跳转。模型调用、保存回复及两域联合备份按计划后续接入。
+5. 见域对话「添加功能 → 选择资料 → Life 笔记」可本地检索、选入片段、确认后向 Gemini 单角色提问，并从回复引用打开 Life 原文。自动检索、保存回复及联合备份按后续阶段实施。[第五期实施计划](docs/plans/phase-5-knowledge-base.md)
 
 新增[Android 宠物陪伴实施计划](docs/plans/android-companion.md)：三域菜单、公共 AI 唯一配置与 Key 管理、宠物会话／记忆和本地存储已接入。陪伴页、App 内小窗和系统悬浮使用同一个已选角色，支持切换 8 个内置 Live2D 模型和导入本地模型。电脑构建需配置 Cubism SDK for Java 5 R5，目标手机验收另行记录。语音等扩展随后逐步加入，新增备份最后实施，第五期联合备份与最后阶段衔接。[SDK 配置说明](core/live2d/README.md) · [近期功能与验证](docs/engineering/android-companion-desktop-20261123.md#模型切换与自动穿透)
 

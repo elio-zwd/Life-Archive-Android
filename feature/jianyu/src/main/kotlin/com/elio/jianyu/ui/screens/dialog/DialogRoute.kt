@@ -38,6 +38,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.unit.dp
 import com.elio.jianyu.domain.ContextSourceType
+import com.elio.jianyu.domain.LifeExcerpt
+import com.elio.jianyu.domain.LifeQuestion
+import com.elio.jianyu.domain.OpenLifeNote
+import com.elio.jianyu.domain.withinLifeExcerptBudget
 import com.elio.jianyu.profile.UserAvatarSnapshot
 import com.elio.jianyu.execution.SearchMode
 import com.elio.jianyu.skill.catalog.OfficialSkillCatalog
@@ -46,6 +50,7 @@ import com.elio.jianyu.ui.LocalLifeKnowledge
 import com.elio.jianyu.viewmodel.ConversationSession as RoundtableViewModel
 import com.elio.jianyu.viewmodel.ConversationContextSelection
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
 
 /**
  * 见域「对话」页面 Route 桥接层。
@@ -66,7 +71,8 @@ fun DialogRoute(
 ) {
     val sessions by viewModel.allSessions.collectAsStateWithLifecycle()
     val currentSession by viewModel.currentSession.collectAsStateWithLifecycle()
-    val messages by viewModel.currentMessages.collectAsStateWithLifecycle()
+    val normalMessages by viewModel.currentMessages.collectAsStateWithLifecycle()
+    val lifeTurns by viewModel.currentLifeTurns.collectAsStateWithLifecycle()
     val characters by viewModel.allCharacters.collectAsStateWithLifecycle()
     val characterGroups by viewModel.allGroups.collectAsStateWithLifecycle()
     val participantIds by viewModel.currentParticipantIds.collectAsStateWithLifecycle()
@@ -85,14 +91,17 @@ fun DialogRoute(
     var renameTitle by remember { mutableStateOf<String?>(null) }
     var contextConfirmation by remember { mutableStateOf<DialogContextState?>(null) }
     val lifeKnowledge = LocalLifeKnowledge.current
-    var showLifeKnowledge by remember { mutableStateOf(false) }
+    var showLifeKnowledge by remember(currentSession?.id, contentEpoch) { mutableStateOf(false) }
+    var lifeSelection by remember(currentSession?.id, contentEpoch) { mutableStateOf(emptyList<LifeExcerpt>()) }
+    var lifeConfirmation by remember(currentSession?.id, contentEpoch) { mutableStateOf<LifeQuestion?>(null) }
+    var lifeSendBusy by remember(currentSession?.id, contentEpoch) { mutableStateOf(false) }
     var showReferenceDialog by remember { mutableStateOf(false) }
     var messageActionId by remember { mutableStateOf<String?>(null) }
     androidx.compose.runtime.SideEffect {
         DialogDraftMemory.save(contentEpoch, localState.composerState)
         onDetailChanged(localState.activeOverlay != DialogOverlayType.NONE || localState.expandedAnswerIds.isNotEmpty() ||
             localState.isMoreMenuOpen || renameTitle != null || contextConfirmation != null || showLifeKnowledge ||
-            showReferenceDialog || messageActionId != null)
+            showReferenceDialog || messageActionId != null || lifeConfirmation != null)
     }
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -141,6 +150,10 @@ fun DialogRoute(
         }
     }
 
+    val visibleLifeTurns = remember(lifeTurns, currentSession?.id) { lifeTurns.filter { it.question.chatId == currentSession?.id } }
+    val messages = remember(normalMessages, visibleLifeTurns) {
+        (normalMessages + visibleLifeTurns.flatMap { listOf(it.question, it.answer) }).sortedBy { it.timestamp }
+    }
     val uiState = mapDialogUiState(
         localState = localState,
         sessions = sessions,
@@ -156,7 +169,8 @@ fun DialogRoute(
         thinkingIntensity = thinkingIntensity,
         showMessageTimestamps = appPreferences.showMessageTimestamps,
         characterGroups = characterGroups,
-    )
+        lifeCitations = visibleLifeTurns.associate { it.answer.id to it.citations },
+    ).copy(lifeSelectionCount = lifeSelection.size)
 
     fun resolveSessionId(rawId: String): Long? =
         rawId.toLongOrNull() ?: currentSession?.id
@@ -183,7 +197,18 @@ fun DialogRoute(
                             viewModel.cancelRoundtable()
                         } else {
                             val text = uiState.composerState.inputText.trim()
-                            if (text.isNotEmpty()) {
+                            if (text.isNotEmpty() && lifeSelection.isNotEmpty()) {
+                                val sessionId = currentSession?.id
+                                val model = viewModel.lifeAnswerModel()
+                                val role = uiState.composerState.targetRole?.takeIf { target ->
+                                    uiState.activeRoles.any { it.id == target.id }
+                                } ?: uiState.activeRoles.firstOrNull()
+                                when {
+                                    model == null -> Toast.makeText(context, "Life 资料目前支持 Gemini 单角色回答，或可清除选择后普通发送。", Toast.LENGTH_SHORT).show()
+                                    sessionId == null || role == null -> Toast.makeText(context, "请先选择会话和答复角色。", Toast.LENGTH_SHORT).show()
+                                    else -> lifeConfirmation = LifeQuestion(sessionId, role.id, model, text, lifeSelection)
+                                }
+                            } else if (text.isNotEmpty()) {
                                 val accepted = viewModel.askQuestion(
                                     text,
                                     uiState.composerState.targetRole?.id,
@@ -193,6 +218,23 @@ fun DialogRoute(
                                         composerState = clearComposerAfterSubmission(uiState.composerState),
                                     )
                                 }
+                            }
+                        }
+                    }
+                    DialogEvent.ClearLifeSelection -> lifeSelection = emptyList()
+                    is DialogEvent.OpenLifeCitation -> if (lifeKnowledge != null) {
+                        scope.launch {
+                            val result = try {
+                                lifeKnowledge.open(event.citation)
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                OpenLifeNote.UNAVAILABLE
+                            }
+                            when (result) {
+                                OpenLifeNote.OPENED -> Unit
+                                OpenLifeNote.MISSING -> Toast.makeText(context, "原笔记已移入回收站或不存在。", Toast.LENGTH_SHORT).show()
+                                OpenLifeNote.UNAVAILABLE -> Toast.makeText(context, "暂时无法打开 Life 原文。", Toast.LENGTH_SHORT).show()
                             }
                         }
                     }
@@ -530,10 +572,41 @@ fun DialogRoute(
     }
 
     if (showLifeKnowledge && lifeKnowledge != null) {
-        LifeKnowledgeDialog(lifeKnowledge, onDismiss = { showLifeKnowledge = false }, onOpened = {
+        LifeKnowledgeDialog(lifeKnowledge, selectedCount = lifeSelection.size,
+            onSelected = { excerpt ->
+                val next = lifeSelection + excerpt
+                next.withinLifeExcerptBudget().also { if (it) lifeSelection = next }
+            }, onDismiss = {
+                showLifeKnowledge = false
+                if (lifeSelection.isNotEmpty()) contextConfirmation = null
+            }, onOpened = {
             showLifeKnowledge = false
             contextConfirmation = null
         })
+    }
+
+    if (lifeKnowledge != null) lifeConfirmation?.let { question ->
+        LifeSendConfirmation(question, uiState.activeRoles, lifeSendBusy,
+            onChange = { next -> lifeConfirmation = next; lifeSelection = next.excerpts },
+            onDismiss = { lifeConfirmation = null },
+            onConfirm = {
+                if (!lifeSendBusy && uiState.composerState.inputText.trim() == question.question) {
+                    lifeSendBusy = true
+                    scope.launch {
+                        try {
+                            if (viewModel.askLifeQuestion(question, lifeKnowledge)) {
+                                lifeSelection = emptyList()
+                                lifeConfirmation = null
+                                if (localState.composerState.inputText.trim() == question.question) {
+                                    localState = localState.copy(composerState = clearComposerAfterSubmission(localState.composerState))
+                                }
+                            }
+                        } finally {
+                            lifeSendBusy = false
+                        }
+                    }
+                }
+            })
     }
 
     if (showReferenceDialog) {

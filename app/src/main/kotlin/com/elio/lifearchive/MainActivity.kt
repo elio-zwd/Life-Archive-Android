@@ -87,7 +87,7 @@ class MainActivity : ComponentActivity() {
             val lifeNote by businessHost.lifeNote.collectAsStateWithLifecycle()
             val companionChatRequest by businessHost.companionChatRequest.collectAsStateWithLifecycle()
             val companionSettingsRequest by businessHost.companionSettingsRequest.collectAsStateWithLifecycle()
-            val knowledge = remember { LifeKnowledgeAdapter(library, businessHost::openLifeNote) }
+            val knowledge = remember { LifeKnowledgeAdapter(library, notes, businessHost::openLifeNote) }
             val dark = when (state.preferences.theme) {
                 ThemeMode.SYSTEM -> isSystemInDarkTheme()
                 ThemeMode.DARK -> true

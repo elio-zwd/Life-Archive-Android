@@ -47,6 +47,10 @@ interface NotesRepository {
     suspend fun createManaged(path: String, document: RawDocument, authored: Boolean = true): NoteResult<NoteSnapshot> = create(path, document)
     suspend fun saveContent(id: NoteId, expected: DocumentVersion, document: RawDocument, acknowledgedDraftRevision: Long? = null): NoteResult<NoteSnapshot> = save(id, expected, document, acknowledgedDraftRevision)
     suspend fun read(id: NoteId): NoteResult<NoteSnapshot>
+    val knowledgeEpoch: Long get() = 0L
+    suspend fun readKnowledgeNotes(ids: Set<NoteId>): Map<NoteId, NoteSnapshot> = ids.mapNotNull { id ->
+        (read(id) as? NoteResult.Success)?.value?.let { id to it }
+    }.toMap()
     suspend fun save(id: NoteId, expected: DocumentVersion, document: RawDocument, acknowledgedDraftRevision: Long? = null): NoteResult<NoteSnapshot>
     suspend fun readDraft(id: NoteId): NoteResult<Draft?>
     suspend fun writeDraft(draft: Draft): NoteResult<Unit>

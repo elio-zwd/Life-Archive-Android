@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -33,6 +34,8 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.elio.jianyu.domain.LifeKnowledge
+import com.elio.jianyu.domain.LifeExcerpt
+import com.elio.jianyu.domain.LifeQuestion
 import com.elio.jianyu.domain.LifeKnowledgeHit
 import com.elio.jianyu.domain.LifeKnowledgeQuery
 import com.elio.jianyu.domain.LifeKnowledgeResult
@@ -44,7 +47,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
-internal fun LifeKnowledgeDialog(knowledge: LifeKnowledge, onDismiss: () -> Unit, onOpened: () -> Unit) {
+internal fun LifeKnowledgeDialog(
+    knowledge: LifeKnowledge, selectedCount: Int, onSelected: (LifeExcerpt) -> Boolean,
+    onDismiss: () -> Unit, onOpened: () -> Unit,
+) {
     var query by remember { mutableStateOf(LifeKnowledgeQuery()) }
     var result by remember { mutableStateOf<LifeKnowledgeResult?>(null) }
     var completedQuery by remember { mutableStateOf<LifeKnowledgeQuery?>(null) }
@@ -75,9 +81,29 @@ internal fun LifeKnowledgeDialog(knowledge: LifeKnowledge, onDismiss: () -> Unit
                     Text(selected.path, style = MaterialTheme.typography.labelSmall)
                     Text(selected.excerpt.ifBlank { "没有可预览的正文片段" })
                     openError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                    TextButton(enabled = !opening, onClick = {
+                        opening = true
+                        scope.launch {
+                            try {
+                                val excerpt = knowledge.excerpt(selected)
+                                when {
+                                    excerpt == null -> openError = "无法读取该片段，笔记可能已变化，请重新查找。"
+                                    onSelected(excerpt) -> { preview = null; openError = null }
+                                    else -> openError = "片段已选中，或超出本轮 4 篇、6 段、2400 字限制。"
+                                }
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                openError = "暂时无法读取 Life 片段，请重试。"
+                            } finally {
+                                opening = false
+                            }
+                        }
+                    }) { Text("选入本轮") }
                 }
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (selectedCount > 0) Text("已选 $selectedCount 个 Life 片段")
                     OutlinedTextField(
                         value = query.text,
                         onValueChange = { query = query.copy(text = it) },
@@ -138,7 +164,7 @@ internal fun LifeKnowledgeDialog(knowledge: LifeKnowledge, onDismiss: () -> Unit
         },
         confirmButton = {
             val selected = preview
-            if (selected == null) TextButton(onClick = onDismiss) { Text("关闭") }
+            if (selected == null) TextButton(onClick = onDismiss) { Text(if (selectedCount > 0) "完成选择" else "关闭") }
             else TextButton(enabled = !opening, onClick = open@{
                 if (opening) return@open
                 opening = true
@@ -158,6 +184,52 @@ internal fun LifeKnowledgeDialog(knowledge: LifeKnowledge, onDismiss: () -> Unit
                     }
                 }
             }) { Text("打开 Life 原文") }
+        },
+    )
+}
+
+@Composable
+internal fun LifeSendConfirmation(
+    question: LifeQuestion,
+    roles: List<SkillRoleUiModel>,
+    busy: Boolean,
+    onChange: (LifeQuestion) -> Unit,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = { Text("确认发送 Life 资料") },
+        text = {
+            Column(Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("模型 · ${question.model.displayName}", style = MaterialTheme.typography.titleSmall)
+                Text("本轮向所选模型发送下面的问题和片段。")
+                if (roles.size > 1) Row(
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    roles.forEach { role ->
+                        FilterChip(selected = question.characterId == role.id, enabled = !busy,
+                            onClick = { onChange(question.copy(characterId = role.id)) }, label = { Text(role.name) })
+                    }
+                } else roles.singleOrNull()?.let { Text("答复角色 · ${it.name}") }
+                Text(question.question)
+                question.excerpts.forEachIndexed { index, excerpt ->
+                    HorizontalDivider()
+                    Text("[${index + 1}] ${excerpt.citation.title}", style = MaterialTheme.typography.titleSmall)
+                    Text(excerpt.text)
+                    TextButton(enabled = !busy, onClick = {
+                        onChange(question.copy(excerpts = question.excerpts.filterIndexed { i, _ -> i != index }))
+                    }) { Text("移除此片段") }
+                }
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !busy) { Text("返回") } },
+        confirmButton = {
+            TextButton(onClick = onConfirm, enabled = !busy && question.withinBudget()) {
+                Text(if (busy) "正在复核…" else "确认并发送")
+            }
         },
     )
 }
