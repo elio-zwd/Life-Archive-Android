@@ -6,6 +6,9 @@ import com.elio.lifearchive.data.ai.SharedAiRuntime
 import com.elio.lifearchive.domain.ai.*
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.flow.toList
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
@@ -25,10 +28,11 @@ class SharedGatewayTest {
         override fun write(records: List<ApiKeyRecord>): Boolean { rows = records; return true }
         override fun clear(): Boolean { rows = emptyList(); return true }
     }
-    private fun runtime(sse: String, count: () -> Unit = {}): SharedAiRuntime {
+    private fun runtime(sse: String, capture: (Request) -> Unit = {}, count: () -> Unit = {}): SharedAiRuntime {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val client = OkHttpClient.Builder().addInterceptor { chain ->
             count()
+            capture(chain.request())
             Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
                 .body(sse.toResponseBody("text/event-stream".toMediaType())).build()
         }.build()
@@ -48,6 +52,26 @@ data: {"candidates":[{"content":{"parts":[{"text":"好"}]},"finishReason":"STOP"
         runtime.configuration.selectModel(AiUseCase.PET_REPLY, AiModel.GEMINI_25_FLASH)
         val events = runtime.generate(request()).toList()
         assertEquals(listOf(AiEvent.Text("你"), AiEvent.Text("你好"), AiEvent.Complete("你好")), events)
+    }
+    @Test fun hydrogenUsesItsOfficialTextEndpointAndLowThinking() = runBlocking {
+        var outgoing: Request? = null
+        val runtime = runtime(
+            """data: {"candidates":[{"content":{"parts":[{"text":"你好"}]},"finishReason":"STOP"}]}""",
+            capture = { outgoing = it },
+        )
+        val hydrogen = AiModel.GEMINI_4_HYDROGEN
+        runtime.configuration.selectModel(AiUseCase.ROUNDTABLE_ANSWER, hydrogen)
+        val selectedRequest = request().copy(useCase = AiUseCase.ROUNDTABLE_ANSWER, confirmedModel = hydrogen)
+        assertEquals(AiEvent.Complete("你好"), runtime.generate(selectedRequest).toList().last())
+
+        val sent = checkNotNull(outgoing)
+        assertEquals("/v1beta/models/gemini-4-hydrogen:streamGenerateContent", sent.url.encodedPath)
+        val buffer = okio.Buffer()
+        checkNotNull(sent.body).writeTo(buffer)
+        val payload = Json.parseToJsonElement(buffer.readUtf8()).jsonObject
+        val thinking = payload.getValue("generationConfig").jsonObject.getValue("thinkingConfig").jsonObject
+        assertEquals("LOW", thinking.getValue("thinkingLevel").jsonPrimitive.content)
+        assertFalse(payload.containsKey("tools"))
     }
     @Test fun changedConfirmedModelStopsBeforeAnyNetworkCall() = runBlocking {
         var calls = 0

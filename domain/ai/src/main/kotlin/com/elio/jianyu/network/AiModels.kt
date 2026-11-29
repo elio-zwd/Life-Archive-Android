@@ -17,6 +17,13 @@ enum class AiModel(
     val displayName: String,
     val supportsWebGrounding: Boolean = false,
 ) {
+    GEMINI_4_HYDROGEN(
+        provider = AiProvider.GEMINI,
+        modelId = "gemini-4-hydrogen",
+        displayName = "Gemini 4 Hydrogen",
+        // 免费层提供文本请求；Google Search 接地属于付费层。
+        supportsWebGrounding = false,
+    ),
     GEMINI_38_FLASH(
         provider = AiProvider.GEMINI,
         modelId = "gemini-3.8-flash",
@@ -95,7 +102,10 @@ enum class AiUseCase(
     ROUNDTABLE_ANSWER("对话角色回答", "Skill 角色的最终文本回答", setOf(AiProvider.GEMINI, AiProvider.DEEPSEEK)),
     ISSUE_EXECUTION("成果生成", "生成并整理可保存的成果内容", setOf(AiProvider.GEMINI, AiProvider.DEEPSEEK)),
     PET_REPLY("伙伴对话", "宠物日常交流与触摸回应", setOf(AiProvider.GEMINI, AiProvider.DEEPSEEK)),
-    PET_GREETING("伙伴主动短句", "桌面陪伴的低频问候", setOf(AiProvider.GEMINI, AiProvider.DEEPSEEK)),
+    PET_GREETING("伙伴主动短句", "桌面陪伴的低频问候", setOf(AiProvider.GEMINI, AiProvider.DEEPSEEK));
+
+    fun supportsModel(model: AiModel): Boolean = model.provider in supportedProviders &&
+        (this != WEB_GROUNDING || model.supportsWebGrounding)
 }
 
 /** 只持久化用户明确选择的提供商与模型，不保存任何密钥。 */

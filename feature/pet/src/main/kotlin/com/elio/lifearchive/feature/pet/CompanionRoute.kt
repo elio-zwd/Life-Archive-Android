@@ -165,7 +165,7 @@ internal fun companionViewModel(repository: CompanionRepository): CompanionViewM
             item { Row { listOf(AiUseCase.PET_REPLY, AiUseCase.PET_GREETING).forEach { purpose ->
                 FilterChip(selected = useCase == purpose, onClick = { useCase = purpose }, label = { Text(purpose.displayName) })
             } } }
-            items(AiModel.entries.filter { it.provider in useCase.supportedProviders }) { model ->
+            items(AiModel.entries.filter(useCase::supportsModel)) { model ->
                 FilterChip(selected = config.modelFor(useCase) == model, onClick = {
                     runCatching { ai.configuration.selectModel(useCase, model) }
                         .onSuccess { selectionError = null }

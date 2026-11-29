@@ -449,8 +449,7 @@ private fun ModelSelectionSheet(
                 fontWeight = FontWeight.SemiBold,
             )
             val models = AiModel.entries.filter { model ->
-                model.provider == selectedModel.provider &&
-                    (useCase != AiUseCase.WEB_GROUNDING || model.supportsWebGrounding)
+                model.provider == selectedModel.provider && useCase.supportsModel(model)
             }
             models.forEachIndexed { index, model ->
                 Row(

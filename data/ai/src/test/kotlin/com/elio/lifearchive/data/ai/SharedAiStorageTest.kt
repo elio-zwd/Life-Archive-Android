@@ -25,6 +25,20 @@ class SharedAiStorageTest {
         assertTrue(first.reset())
         assertEquals(AiModel.GEMINI_38_FLASH, AiConfigurationRepository(context).configuration.value.modelFor(AiUseCase.ROUNDTABLE_ANSWER))
     }
+    @Test fun hydrogenSelectionPersistsForTextAndKeepsTheFreeModelOutOfGrounding() {
+        val repo = AiConfigurationRepository(context)
+        val hydrogen = AiModel.GEMINI_4_HYDROGEN
+        val textUses = AiUseCase.entries.filterNot { it == AiUseCase.WEB_GROUNDING }
+        textUses.forEach { repo.selectModel(it, hydrogen) }
+
+        val restored = AiConfigurationRepository(context).configuration.value
+        textUses.forEach { assertEquals(hydrogen, restored.modelFor(it)) }
+        assertEquals(AiModel.GEMINI_25_FLASH, restored.modelFor(AiUseCase.WEB_GROUNDING))
+        assertFalse(AiUseCase.WEB_GROUNDING.supportsModel(hydrogen))
+        assertTrue(runCatching { repo.selectModel(AiUseCase.WEB_GROUNDING, hydrogen) }.exceptionOrNull() is IllegalArgumentException)
+        assertEquals("low", hydrogen.geminiInteractionThinkingLevel("minimal"))
+        assertEquals("medium", hydrogen.geminiInteractionThinkingLevel("medium"))
+    }
     @Test fun encryptedLegacyFileIsMovedWithoutDecryptingOrCopyingIntoBackup() {
         val old = File(context.noBackupFilesDir, "jianyu/synthetic.enc").apply { parentFile!!.mkdirs(); writeText("synthetic-encrypted-envelope") }
         val target = context.sharedAiKeyFile("synthetic.enc")

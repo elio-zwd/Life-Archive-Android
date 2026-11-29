@@ -24,7 +24,7 @@ class AiConfigurationRepository(context: Context) : AiConfiguration {
     }
 
     override fun selectModel(useCase: AiUseCase, model: AiModel) {
-        require(model.provider in useCase.supportedProviders) { "该用途不支持 ${model.provider.displayName}" }
+        require(useCase.supportsModel(model)) { "该用途不支持 ${model.displayName}" }
         save(_configuration.value.copyWith(useCase, model))
     }
 
@@ -41,7 +41,7 @@ class AiConfigurationRepository(context: Context) : AiConfiguration {
             AiUseCase.entries.associateWith { useCase ->
                 preferences.getString("$KEY_MODEL.${useCase.name}", null)
                     ?.let { raw -> AiModel.entries.firstOrNull { it.name == raw } }
-                    ?.takeIf { it.provider in useCase.supportedProviders }
+                    ?.takeIf(useCase::supportsModel)
                     ?: defaultModel(useCase)
             },
         )
@@ -71,6 +71,7 @@ private fun AiRuntimeConfiguration.copyWith(
 )
 
 private val GEMINI_MODELS_WITHOUT_MINIMAL_THINKING = setOf(
+    AiModel.GEMINI_4_HYDROGEN,
     AiModel.GEMINI_38_FLASH,
     AiModel.GEMINI_37_FLASH,
     AiModel.GEMINI_25_FLASH,

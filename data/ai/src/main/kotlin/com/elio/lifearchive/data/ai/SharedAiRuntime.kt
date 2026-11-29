@@ -160,7 +160,13 @@ internal fun createTextRequest(request: AiRequest, model: AiModel, secret: Strin
                 put("role", if (message.role == AiRole.USER) "user" else "model")
                 putJsonArray("parts") { add(buildJsonObject { put("text", message.text) }) }
             }) } }
-            putJsonObject("generationConfig") { put("maxOutputTokens", 2048) }
+            putJsonObject("generationConfig") {
+                put("maxOutputTokens", 2048)
+                if (model == AiModel.GEMINI_4_HYDROGEN) {
+                    // Hydrogen 默认使用高思考档。短答复的令牌预算也包含思考令牌。
+                    putJsonObject("thinkingConfig") { put("thinkingLevel", "LOW") }
+                }
+            }
         } else {
             put("model", model.modelId); put("stream", true); put("max_tokens", 2048)
             putJsonObject("thinking") { put("type", "disabled") }
