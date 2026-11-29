@@ -1,6 +1,7 @@
 package com.elio.jianyu.roundtable
 
 import com.elio.jianyu.network.InteractionAttemptLimitException
+import com.elio.jianyu.network.InteractionResultUnconfirmedException
 import com.elio.jianyu.network.DeepSeekEmptyResponseException
 import com.elio.jianyu.network.isInteractionContextUnavailable
 import com.elio.jianyu.network.retry.ApiCallFailure
@@ -50,9 +51,11 @@ internal fun conversationFailureNotice(error: Throwable): String = when {
             in 500..599 -> "服务暂时不可用，自动重试后仍未完成，可稍后重试。"
             else -> "服务拒绝了本次请求，可检查配置后重试。"
         }
-        is ApiCallFailure.Unknown -> if (failure.cause is InteractionAttemptLimitException) {
-            "自动重试后仍未完成，可稍后重试。"
-        } else "回答生成中断，可稍后重试。"
+        is ApiCallFailure.Unknown -> when (failure.cause) {
+            is InteractionAttemptLimitException -> "自动重试后仍未完成，可稍后重试。"
+            is InteractionResultUnconfirmedException -> "未能取回原请求的完整回答，可手动重试。"
+            else -> "回答生成中断，可稍后重试。"
+        }
     }
     else -> "回答生成中断，可稍后重试。"
 }

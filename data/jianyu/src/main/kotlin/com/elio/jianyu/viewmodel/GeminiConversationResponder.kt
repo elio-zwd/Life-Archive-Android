@@ -145,6 +145,7 @@ internal class GeminiConversationResponder(
             },
             onAttemptStarted = onAttemptStarted,
             onTextUpdate = onTextUpdate,
+            allowFallbackGeneration = false,
         )
         val answerStarted = System.currentTimeMillis()
         val response = try {
@@ -185,6 +186,7 @@ internal class GeminiConversationResponder(
                 isRequired = false,
                 onAttemptStarted = { onTextUpdate(response.outputText) },
                 onTextUpdate = { onTextUpdate(response.outputText + it) },
+                allowFallbackGeneration = false,
             )
         }
         val text = finalResponse.outputText

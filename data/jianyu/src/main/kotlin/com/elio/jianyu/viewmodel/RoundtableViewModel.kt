@@ -879,8 +879,18 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
             )
 
             val allMsgs = chatRepo.getMessages(sessionId)
-            val userMsgs = allMsgs.filter { it.senderId == "user" }
-            if (userMsgs.size == 1) generateSessionTitle(sessionId, questionRunId, text)
+            if (allMsgs.count { it.senderId == "user" } == 1) {
+                val completedRoleIds = allMsgs.asSequence()
+                    .filter {
+                        it.questionMessageId == questionRunId && !it.isPending &&
+                            it.answerStatus == MessageAnswerStatus.COMPLETED
+                    }
+                    .map { it.senderId }
+                    .toSet()
+                if (completedRoleIds.containsAll(targetCharacterIds)) {
+                    generateSessionTitle(sessionId, questionRunId, text)
+                }
+            }
             updateRoundActionState(sessionId)
         }
         return true

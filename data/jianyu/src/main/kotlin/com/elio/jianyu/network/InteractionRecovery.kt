@@ -60,6 +60,7 @@ internal class InteractionAttemptLimitException(
     val lastKeyId: String? = null,
 ) : Exception("生成重试次数已达上限", lastFailure)
 internal class InteractionContextUnavailableException : Exception("云端会话上下文不可用")
+internal class InteractionResultUnconfirmedException(cause: Exception) : Exception("未能确认原请求的生成结果", cause)
 
 /** 保活注释不刷新期限；当前协程库的 Flow.timeout 会丢失 close(cause)，因此显式传播通道错误。 */
 internal fun <T> Flow<T>.withInteractionEventTimeout(timeoutMs: Long = 60_000L): Flow<T> = flow {
@@ -157,6 +158,7 @@ internal suspend fun executeInteractionAttempt(
     stream: suspend ((String) -> Unit) -> StreamedInteraction,
     retrieve: suspend (String) -> StreamedInteraction?,
     fallback: suspend () -> StreamedInteraction,
+    allowFallbackGeneration: Boolean = true,
 ): StreamedInteraction {
     var createdId: String? = null
     return try {
@@ -166,9 +168,18 @@ internal suspend fun executeInteractionAttempt(
     } catch (error: Exception) {
         if (!shouldFallbackToNonStreaming(error)) throw error
         currentCoroutineContext().ensureActive()
-        val recovered = createdId?.let { retrieve(it) }
+        val recovered = try {
+            createdId?.let { retrieve(it) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (lookupError: Exception) {
+            if (allowFallbackGeneration) throw lookupError
+            throw InteractionResultUnconfirmedException(lookupError)
+        }
         recovered ?: run {
             currentCoroutineContext().ensureActive()
+            // 断流时服务端可能已开始生成，未取回结果不能作为重新提交的依据。
+            if (!allowFallbackGeneration) throw InteractionResultUnconfirmedException(error)
             fallback()
         }
     }

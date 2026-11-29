@@ -81,7 +81,8 @@ object GeminiInteractionsTransport {
         isRequired: Boolean = true,
         reserveForRequired: Int = 0,
         onAttemptStarted: suspend () -> Unit = {},
-        onTextUpdate: suspend (String) -> Unit = {}
+        onTextUpdate: suspend (String) -> Unit = {},
+        allowFallbackGeneration: Boolean = true,
     ): StreamedInteraction {
         TelemetryRepository.init(context)
         val telemetryPhase = when {
@@ -114,6 +115,7 @@ object GeminiInteractionsTransport {
             failureClassifier = ::classifyInteractionFailure,
         ) { secret ->
             executeInteractionAttempt(
+                allowFallbackGeneration = allowFallbackGeneration,
                 stream = { onCreated ->
                     try {
                         streamSingleAttempt(
@@ -511,7 +513,7 @@ internal class InteractionStreamTransportException(
 ) : IOException(message, cause)
 
 internal class InteractionStreamStalledException(timeoutMs: Long) : IOException(
-    "流式响应连续 ${timeoutMs / 1000} 秒未收到数据事件（保活不计）；将查询已有结果或尝试非流式生成",
+    "流式响应连续 ${timeoutMs / 1000} 秒未收到数据事件（保活不计）",
 )
 
 internal class InteractionStreamProtocolException(
