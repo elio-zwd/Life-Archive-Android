@@ -17,7 +17,7 @@
 - [第四期：电脑端阅读显示与修改差异](plans/phase-4-pc-reading.md)：长文阅读、当前笔记与 Git 提交对比；代码、电脑检查与真实资料基线状态见[四期 PC 交接](engineering/phase-4-pc-reading-handoff.md)。
 - [第四期优化：笔记分类与整理制度](plans/phase-4-note-organization.md)：独立实施主题／类型归档、三级标签、批量预览整理与真实内容时间；不强设 AI 内容第三类。
 - [分类整理交接](engineering/note-organization-handoff.md)：接口、备份迁移、工具用法、实际检查和产物；[独立真机清单](testing/note-organization-manual-acceptance.md)区分电脑与设备结果。
-- 见域对话「选择资料」可查找 Life 笔记、手动选片段并按轮确认发送，回复保留可点开的来源。自动检索、保存回复和联合备份按第五期计划推进。[第五期实施计划](plans/phase-5-knowledge-base.md)
+- 见域对话可手动或自动查找 Life 片段，发送前逐轮确认。Life 阅读页可发起提问，见域回复可存为 Life 笔记。联合备份按第五期计划推进。[第五期实施计划](plans/phase-5-knowledge-base.md)
 - 公共 AI 和宠物核心已接入。页面与两类小窗共用所选 Live2D 模型，支持内置选择及本地导入，目标手机另验。核心先行，扩展随后，新增备份最后实施。[Android 宠物陪伴实施计划](plans/android-companion.md)
 - 桌面角色交互交接记录抚摸、拖动、临时聊天、问候及最新的模型切换、自动穿透、走动与验证；随包台词可通过维护 Prompt 增补。[桌面角色交互交接](engineering/android-companion-desktop-20261123.md) · [词库维护 Prompt](prompts/companion-lines.md)
 
