@@ -42,10 +42,18 @@ try {
         'assets/live2d/Hiyori/Hiyori.model3.json', 'assets/live2d/Hiyori/Hiyori.moc3',
         'assets/live2d/Hiyori/Hiyori.2048/texture_00.png', 'assets/live2d/Hiyori/Hiyori.2048/texture_01.png',
         'assets/live2d/Hiyori/motions/Hiyori_m04.motion3.json',
+        'assets/live2d/Haru/Haru.model3.json', 'assets/live2d/Haru/Haru.moc3',
+        'assets/live2d/Mao/Mao.model3.json', 'assets/live2d/Mao/Mao.moc3',
+        'assets/live2d/Mark/Mark.model3.json', 'assets/live2d/Mark/Mark.moc3',
+        'assets/live2d/Natori/Natori.model3.json', 'assets/live2d/Natori/Natori.moc3',
+        'assets/live2d/Ren/Ren.model3.json', 'assets/live2d/Ren/Ren.moc3',
+        'assets/live2d/Rice/Rice.model3.json', 'assets/live2d/Rice/Rice.moc3',
+        'assets/live2d/Wanko/Wanko.model3.json', 'assets/live2d/Wanko/Wanko.moc3',
         'assets/com/live2d/sdk/cubism/framework/shaders/standardES/VertShaderSrc.vert',
         'assets/live2d/licenses/SDK-LICENSE.md', 'assets/live2d/licenses/Core-LICENSE.md', 'assets/live2d/licenses/Framework-LICENSE.md'
     )) {
         if ($mode -eq 'missing-native' -and $name.StartsWith('lib/')) { continue }
+        if ($mode -eq 'missing-model' -and $name -eq 'assets/live2d/Mao/Mao.moc3') { continue }
         $stream = $archive.CreateEntry($name).Open()
         try { $stream.WriteByte(42) } finally { $stream.Dispose() }
     }
@@ -61,10 +69,11 @@ Assert-Task ($LASTEXITCODE -eq 0) '帮助正常退出'
 Assert-Task ($LASTEXITCODE -eq 0) '预演正常退出'
 Assert-Task (-not (Test-Path -LiteralPath $taskEvidence)) '预演不创建目录'
 Assert-Task (-not (Test-Path -LiteralPath (Join-Path $taskFixture 'called.txt'))) '帮助和预演不调用 Gradle'
-foreach ($taskMode in @('pass', 'fail', 'no-source', 'missing-native')) {
+foreach ($taskMode in @('pass', 'fail', 'no-source', 'missing-native', 'missing-model')) {
     $taskFixture = New-TaskFixture $taskMode
     $taskEvidence = Join-Path $taskTemp ($taskMode + '-evidence')
-    & $taskPwsh -NoProfile -File (Join-Path $taskFixture 'verify-companion.ps1') -JavaHome (Join-Path $taskFixture 'jdk') -EvidenceDir $taskEvidence *> (Join-Path $taskTemp ($taskMode + '.log'))
+    $taskLog = Join-Path $taskTemp ($taskMode + '.log')
+    & $taskPwsh -NoProfile -File (Join-Path $taskFixture 'verify-companion.ps1') -JavaHome (Join-Path $taskFixture 'jdk') -EvidenceDir $taskEvidence *> $taskLog
     $taskCode = $LASTEXITCODE
     if ($taskMode -eq 'pass') {
         Assert-Task ($taskCode -eq 0) '合成通过结果正常退出'
@@ -81,6 +90,9 @@ foreach ($taskMode in @('pass', 'fail', 'no-source', 'missing-native')) {
     } else {
         Assert-Task ($taskCode -ne 0) "$taskMode 必须失败"
         Assert-Task (-not (Test-Path -LiteralPath (Join-Path $taskEvidence 'summary.json'))) '失败不生成通过报告'
+        if ($taskMode -eq 'missing-model') {
+            Assert-Task ([bool](Select-String -LiteralPath $taskLog -SimpleMatch 'APK 缺少原生伙伴资源：assets/live2d/Mao/Mao.moc3')) '报告实际缺少的内置模型入口'
+        }
     }
 }
 Write-Output "PASS：验收脚本 $taskAssertions 项断言；仅使用合成 Gradle、XML 与文件，不安装环境或操作设备。证据：$taskTemp"
