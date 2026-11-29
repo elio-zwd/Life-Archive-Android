@@ -34,12 +34,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.semantics.Role
 import com.elio.jianyu.domain.ContextSourceType
 import com.elio.jianyu.domain.LifeExcerpt
 import com.elio.jianyu.domain.LifeQuestion
+import com.elio.jianyu.domain.LifeSuggestions
 import com.elio.jianyu.domain.OpenLifeNote
 import com.elio.jianyu.domain.withinLifeExcerptBudget
 import com.elio.jianyu.profile.UserAvatarSnapshot
@@ -51,6 +54,8 @@ import com.elio.jianyu.viewmodel.ConversationSession as RoundtableViewModel
 import com.elio.jianyu.viewmodel.ConversationContextSelection
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
+
+private data class LifePreview(val question: LifeQuestion, val automatic: Boolean = false, val notice: String? = null)
 
 /**
  * 见域「对话」页面 Route 桥接层。
@@ -93,7 +98,9 @@ fun DialogRoute(
     val lifeKnowledge = LocalLifeKnowledge.current
     var showLifeKnowledge by remember(currentSession?.id, contentEpoch) { mutableStateOf(false) }
     var lifeSelection by remember(currentSession?.id, contentEpoch) { mutableStateOf(emptyList<LifeExcerpt>()) }
-    var lifeConfirmation by remember(currentSession?.id, contentEpoch) { mutableStateOf<LifeQuestion?>(null) }
+    var lifeAutoSearch by remember(currentSession?.id, contentEpoch) { mutableStateOf(false) }
+    var lifeLookup by remember(currentSession?.id, contentEpoch) { mutableStateOf<LifeQuestion?>(null) }
+    var lifeConfirmation by remember(currentSession?.id, contentEpoch) { mutableStateOf<LifePreview?>(null) }
     var lifeSendBusy by remember(currentSession?.id, contentEpoch) { mutableStateOf(false) }
     var showReferenceDialog by remember { mutableStateOf(false) }
     var messageActionId by remember { mutableStateOf<String?>(null) }
@@ -101,7 +108,34 @@ fun DialogRoute(
         DialogDraftMemory.save(contentEpoch, localState.composerState)
         onDetailChanged(localState.activeOverlay != DialogOverlayType.NONE || localState.expandedAnswerIds.isNotEmpty() ||
             localState.isMoreMenuOpen || renameTitle != null || contextConfirmation != null || showLifeKnowledge ||
-            showReferenceDialog || messageActionId != null || lifeConfirmation != null)
+            showReferenceDialog || messageActionId != null || lifeConfirmation != null || lifeLookup != null)
+    }
+    LaunchedEffect(lifeKnowledge, lifeLookup) {
+        val request = lifeLookup ?: return@LaunchedEffect
+        val knowledge = lifeKnowledge ?: return@LaunchedEffect
+        val result = try {
+            knowledge.suggest(request.question, request.excerpts)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            LifeSuggestions.Unavailable
+        }
+        if (viewModel.currentSessionId.value == request.sessionId &&
+            localState.composerState.inputText.trim() == request.question && lifeLookup === request
+        ) {
+            lifeConfirmation = when (result) {
+                is LifeSuggestions.Found -> {
+                    val notice = when {
+                        result.pendingIndex > 0 -> "有 ${result.pendingIndex} 篇 Life 笔记的索引待更新。"
+                        result.excerpts.isEmpty() -> "没有找到可自动引用的 Life 片段。"
+                        else -> null
+                    }
+                    LifePreview(request.copy(excerpts = request.excerpts + result.excerpts), automatic = true, notice = notice)
+                }
+                LifeSuggestions.Unavailable -> LifePreview(request, automatic = true, notice = "暂时无法查找 Life 资料。")
+            }
+        }
+        if (lifeLookup === request) lifeLookup = null
     }
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -170,7 +204,13 @@ fun DialogRoute(
         showMessageTimestamps = appPreferences.showMessageTimestamps,
         characterGroups = characterGroups,
         lifeCitations = visibleLifeTurns.associate { it.answer.id to it.citations },
-    ).copy(lifeSelectionCount = lifeSelection.size)
+    ).copy(lifeSelectionCount = lifeSelection.size, lifeAutoSearch = lifeAutoSearch)
+
+    fun sendOrdinary(text: String): Boolean {
+        if (!viewModel.askQuestion(text, uiState.composerState.targetRole?.id)) return false
+        localState = uiState.copy(composerState = clearComposerAfterSubmission(uiState.composerState))
+        return true
+    }
 
     fun resolveSessionId(rawId: String): Long? =
         rawId.toLongOrNull() ?: currentSession?.id
@@ -197,31 +237,31 @@ fun DialogRoute(
                             viewModel.cancelRoundtable()
                         } else {
                             val text = uiState.composerState.inputText.trim()
-                            if (text.isNotEmpty() && lifeSelection.isNotEmpty()) {
+                            if (text.isNotEmpty() && lifeKnowledge != null && (lifeSelection.isNotEmpty() || lifeAutoSearch)) {
                                 val sessionId = currentSession?.id
                                 val model = viewModel.lifeAnswerModel()
                                 val role = uiState.composerState.targetRole?.takeIf { target ->
                                     uiState.activeRoles.any { it.id == target.id }
                                 } ?: uiState.activeRoles.firstOrNull()
                                 when {
-                                    model == null -> Toast.makeText(context, "Life 资料目前支持 Gemini 单角色回答，或可清除选择后普通发送。", Toast.LENGTH_SHORT).show()
+                                    model == null -> {
+                                        if (lifeSelection.isEmpty()) sendOrdinary(text)
+                                        Toast.makeText(context, "Life 资料目前支持 Gemini 单角色回答。", Toast.LENGTH_SHORT).show()
+                                    }
                                     sessionId == null || role == null -> Toast.makeText(context, "请先选择会话和答复角色。", Toast.LENGTH_SHORT).show()
-                                    else -> lifeConfirmation = LifeQuestion(sessionId, role.id, model, text, lifeSelection)
+                                    else -> {
+                                        val request = LifeQuestion(sessionId, role.id, model, text, lifeSelection)
+                                        if (lifeAutoSearch) lifeLookup = request
+                                        else lifeConfirmation = LifePreview(request)
+                                    }
                                 }
                             } else if (text.isNotEmpty()) {
-                                val accepted = viewModel.askQuestion(
-                                    text,
-                                    uiState.composerState.targetRole?.id,
-                                )
-                                if (accepted) {
-                                    localState = uiState.copy(
-                                        composerState = clearComposerAfterSubmission(uiState.composerState),
-                                    )
-                                }
+                                sendOrdinary(text)
                             }
                         }
                     }
                     DialogEvent.ClearLifeSelection -> lifeSelection = emptyList()
+                    DialogEvent.DisableLifeAutoSearch -> lifeAutoSearch = false
                     is DialogEvent.OpenLifeCitation -> if (lifeKnowledge != null) {
                         scope.launch {
                             val result = try {
@@ -545,6 +585,8 @@ fun DialogRoute(
                 contextConfirmation = updateDialogContextCandidate(state, candidate)
             },
             onOpenLifeKnowledge = if (lifeKnowledge != null) ({ showLifeKnowledge = true }) else null,
+            lifeAutoSearch = lifeAutoSearch,
+            onLifeAutoSearchChange = if (lifeKnowledge != null) ({ enabled -> lifeAutoSearch = enabled }) else null,
             onConfirm = {
                 val selections = state.selectedItems.map { candidate ->
                     ConversationContextSelection(
@@ -572,10 +614,16 @@ fun DialogRoute(
     }
 
     if (showLifeKnowledge && lifeKnowledge != null) {
-        LifeKnowledgeDialog(lifeKnowledge, selectedCount = lifeSelection.size,
+        LifeKnowledgeDialog(lifeKnowledge, selectedCount = lifeConfirmation?.question?.excerpts?.size ?: lifeSelection.size,
             onSelected = { excerpt ->
-                val next = lifeSelection + excerpt
-                next.withinLifeExcerptBudget().also { if (it) lifeSelection = next }
+                val preview = lifeConfirmation
+                val next = (preview?.question?.excerpts ?: lifeSelection) + excerpt
+                next.withinLifeExcerptBudget().also { accepted ->
+                    if (accepted) {
+                        lifeSelection += excerpt
+                        if (preview != null) lifeConfirmation = preview.copy(question = preview.question.copy(excerpts = next))
+                    }
+                }
             }, onDismiss = {
                 showLifeKnowledge = false
                 if (lifeSelection.isNotEmpty()) contextConfirmation = null
@@ -585,10 +633,27 @@ fun DialogRoute(
         })
     }
 
-    if (lifeKnowledge != null) lifeConfirmation?.let { question ->
-        LifeSendConfirmation(question, uiState.activeRoles, lifeSendBusy,
-            onChange = { next -> lifeConfirmation = next; lifeSelection = next.excerpts },
+    if (lifeLookup != null) {
+        AlertDialog(onDismissRequest = { lifeLookup = null }, title = { Text("正在查找 Life 资料") },
+            confirmButton = { TextButton(onClick = { lifeLookup = null }) { Text("返回") } })
+    }
+    if (lifeKnowledge != null && !showLifeKnowledge) lifeConfirmation?.let { preview ->
+        val question = preview.question
+        LifeSendConfirmation(question, uiState.activeRoles, lifeSendBusy, notice = preview.notice,
+            onChange = { next ->
+                lifeConfirmation = preview.copy(question = next)
+                lifeSelection = lifeSelection.filter { it in next.excerpts }
+            },
             onDismiss = { lifeConfirmation = null },
+            onAdd = { showLifeKnowledge = true },
+            onSendNormally = if (preview.automatic) ({
+                if (viewModel.currentSessionId.value == question.sessionId &&
+                    localState.composerState.inputText.trim() == question.question && sendOrdinary(question.question)
+                ) {
+                    lifeSelection = emptyList()
+                    lifeConfirmation = null
+                }
+            }) else null,
             onConfirm = {
                 if (!lifeSendBusy && uiState.composerState.inputText.trim() == question.question) {
                     lifeSendBusy = true
@@ -711,6 +776,8 @@ internal fun DialogContextSelectionDialog(
     onDismiss: () -> Unit,
     onChange: (DialogContextCandidate) -> Unit,
     onOpenLifeKnowledge: (() -> Unit)? = null,
+    lifeAutoSearch: Boolean = false,
+    onLifeAutoSearchChange: ((Boolean) -> Unit)? = null,
     onConfirm: () -> Unit,
 ) {
     val hasIncompleteSelection = state.selectedItems.any { candidate ->
@@ -729,6 +796,15 @@ internal fun DialogContextSelectionDialog(
             ) {
                 if (onOpenLifeKnowledge != null) {
                     TextButton(onClick = onOpenLifeKnowledge) { Text("Life 笔记") }
+                }
+                if (onLifeAutoSearchChange != null) {
+                    Row(Modifier.fillMaxWidth().toggleable(lifeAutoSearch, role = Role.Checkbox,
+                        onValueChange = onLifeAutoSearchChange).padding(vertical = 8.dp),
+                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Checkbox(lifeAutoSearch, onCheckedChange = null)
+                        Text("自动找 Life 资料")
+                    }
                 }
                 Text(
                     "资料和个人背景沿用现有确认规则；Skill 资料只会在你主动“带入当前会话”后出现在这里。",

@@ -30,6 +30,30 @@ class NotesStorageTest {
     private fun created(result: NoteResult<NoteSnapshot>) = (result as NoteResult.Committed).value
     private class Crash : Error()
 
+    @Test fun shortQuestionsMatchOnlyFullTitlesOrTagLevels() = runBlocking {
+        open(temp.newFolder()).use { storage ->
+            val repo = storage.repository
+            val titled = created(repo.create("记录一.md", RawDocument("# 报销\n\n先准备票据。")))
+            val tagged = created(repo.create("记录二.md", RawDocument("---\ntags: [生活/体检]\n---\n带证件。")))
+            created(repo.create("记录三.md", RawDocument("---\ntags: [生活/费用报销]\n---\n也提到了报销和体检。")))
+            created(repo.create("记录四.md", RawDocument("# 报销指南\n\n这里只是一个长标题。")))
+            created(repo.create("记录五.md", RawDocument("# 资料\n\n这是一个泛称。")))
+            suspend fun hits(question: String) = (storage.library.searchKnowledge(
+                KnowledgeQuery(question, mode = KnowledgeSearchMode.QUESTION)) as NoteResult.Success).value.hits.map { it.note.id }
+
+            assertEquals(listOf(titled.summary.id), hits("请问怎么报销？"))
+            assertEquals(listOf(tagged.summary.id), hits("体检要带什么？"))
+            assertTrue(hits("资料在哪里？").isEmpty())
+            assertTrue(hits("签证怎么办？").isEmpty())
+
+            val annual = List(6) { index -> created(repo.create("体检记录-$index.md",
+                RawDocument("---\ntags: [生活/体检]\n---\n历次资料。"))).summary.id }
+            val ranked = hits("体检怎么办？")
+            assertEquals(5, ranked.size)
+            assertTrue(ranked.all { it == tagged.summary.id || it in annual })
+        }
+    }
+
     @Test fun lifeKnowledgeSearchRanksAndFiltersSavedNotesWhilePreservingSourceOffsets() = runBlocking {
         open(temp.newFolder()).use { storage ->
             val repo = storage.repository
@@ -216,5 +240,91 @@ class NotesStorageTest {
             println("电脑热搜索 20 次 p95=${times.sorted()[18]} ms；不代表目标机性能")
         }
         open(root).use { assertEquals(500, it.repository.observeNotes().first().size) }
+    }
+
+    @Test fun questionSearchRanksThirtyChineseQuestionsAndRejectsWeakEvidence() = runBlocking {
+        val questions = listOf(
+            "访客网络隔离" to "家里有客人，访客网络隔离要怎么打开？",
+            "高铁改签手续费" to "高铁改签手续费是多少来着？",
+            "烘焙面团回温" to "从冰箱拿出来以后，烘焙面团回温要等多久？",
+            "跑步心率区间" to "我上次记过跑步心率区间，找得到吗？",
+            "家庭相册备份" to "请问家庭相册备份上次存到哪里了？",
+            "空气滤芯更换" to "有没有记录空气滤芯更换的顺序？",
+            "蓝牙键盘配对" to "蓝牙键盘配对怎么重新开始？",
+            "护照照片规格" to "办理护照要准备哪种照片规格？",
+            "阳台番茄授粉" to "阳台番茄授粉失败时我写了哪些处理办法？",
+            "长途行李清单" to "帮我查一下长途行李清单里漏过什么。",
+            "体检预约流程" to "我想知道体检预约流程的第一步。",
+            "家庭用电账单" to "上个月家庭用电账单哪个项目变化了？",
+            "移动硬盘加密" to "移动硬盘加密之后应该怎样验证？",
+            "离线地图下载" to "没有网络时，离线地图下载用的是哪个菜单？",
+            "出租屋水表读数" to "能告诉我出租屋水表读数的记录方法吗？",
+            "晨间拉伸顺序" to "在家练习，晨间拉伸顺序是什么？",
+            "车辆保养周期" to "请帮我翻出车辆保养周期那条笔记。",
+            "旧家具回收预约" to "有没有旧家具回收预约的电话号码？",
+            "客厅灯光布置" to "客厅灯光布置有哪些选项？",
+            "夏季空调清洁" to "夏季空调清洁应该每年做几次？",
+            "课程录屏权限" to "录屏权限忘了开，上课前要怎么检查？",
+            "银行转账限额" to "昨天调整的银行转账限额是多少？",
+            "自行车补胎工具" to "自行车补胎工具该带哪几件？",
+            "小区访客登记" to "等会带朋友回小区，访客登记在哪里办？",
+            "纸质发票归档" to "纸质发票要怎么归档，有口诀吗？",
+            "Markdown相对路径" to "笔记迁移用到的 markdown 相对路径，之前是怎么处理的？",
+            "咖啡研磨刻度" to "手冲过酸，咖啡研磨刻度当时写的是几格？",
+            "相机白平衡偏移" to "室内拍照偏黄，白平衡偏移写在相机哪页？",
+            "显示器色彩校准" to "想了解一下显示器色彩校准，有自己的记录吗？",
+            "手写笔电量提示" to "手写笔电量提示为什么没有了？",
+        )
+        open(temp.newFolder()).use { storage ->
+            val repo = storage.repository
+            val ids = questions.mapIndexed { index, (term, _) ->
+                val text = when (index % 3) {
+                    0 -> "# $term\n\n步骤记录在这一段。"
+                    1 -> "---\ntags: [归档/$term]\n---\n\n这里记录实测结果。"
+                    else -> "# 日常记录\n\n已验证$term，补充说明见本段。"
+                }
+                created(repo.create("验收/个人笔记/资料-$index.md", RawDocument(text))).summary.id
+            }
+            repeat(500 - ids.size) { index ->
+                val text = when (index) {
+                    0 -> "a".repeat(50 * 1024) + "\n\n这是一篇长资料。"
+                    1 -> "x".repeat(1024 * 1024) + "\n\n山间测绘坐标收录在这里。"
+                    else -> "# 旧记录\n\n时间安排：有关${questions[index % questions.size].first.dropLast(2)}的背景。"
+                }
+                created(repo.create("验收/个人笔记/旧记录-$index.md", RawDocument(text)))
+            }
+            val source = created(repo.create("临时记录.md", RawDocument("---\nother: 星期四谱仪调度\n---\n\n![[南岸测量航标.png]]")))
+            repo.writeDraft(Draft(source.summary.id, source.summary.version, 1, RawDocument("独有未发草稿内容")))
+            val trashed = created(repo.create("准备移除.md", RawDocument("极地风速校准手册")))
+            storage.library.trash(trashed.summary.id, trashed.summary.version)
+            suspend fun listing(text: String) = (storage.library.searchKnowledge(
+                KnowledgeQuery(text, mode = KnowledgeSearchMode.QUESTION)) as NoteResult.Success).value
+            suspend fun find(text: String) = listing(text).hits
+
+            find(questions.first().second)
+            var matched = 0
+            val times = questions.mapIndexed { index, (_, question) ->
+                val start = System.nanoTime()
+                val hits = find(question)
+                val elapsed = (System.nanoTime() - start) / 1_000_000
+                assertTrue(hits.size <= 5)
+                assertEquals(hits.size, hits.map { it.note.id }.distinct().size)
+                if (hits.any { it.note.id == ids[index] }) matched++
+                elapsed
+            }
+            assertTrue("前五条命中 $matched/30", matched >= 24)
+            println("自动找 Life 资料：前五条命中 $matched/30，电脑热检索 p95=${times.sorted()[28]} ms")
+            val longHit = find("请问山间测绘坐标怎么写？").single()
+            assertEquals(1024 * 1024 + 2, longHit.offset)
+            for (question in listOf("", "可以告诉我吗？", "如何改签？", "星期四谱仪调度在哪里？", "南岸测量航标怎么摆？",
+                "有独有未发草稿内容吗？", "极地风速校准手册是什么？", "深海珊瑚采样要多久？", "请问时间安排是什么？")) {
+                assertTrue("不应推荐：$question", find(question).isEmpty())
+            }
+            storage.fault = { if (it == "index") throw IOException("索引暂时不可用") }
+            created(repo.create("台风模型数据.md", RawDocument("台风模型数据的实测值。")))
+            val pending = listing("台风模型数据在哪里？")
+            assertEquals(1, pending.pendingIndex)
+            assertTrue(pending.hits.isEmpty())
+        }
     }
 }

@@ -7,13 +7,18 @@ import com.elio.jianyu.domain.LifeKnowledgeHit
 import com.elio.jianyu.domain.LifeKnowledgeQuery
 import com.elio.jianyu.domain.LifeKnowledgeResult
 import com.elio.jianyu.domain.LifeNoteKind
+import com.elio.jianyu.domain.LifeSuggestions
 import com.elio.jianyu.domain.OpenLifeNote
+import com.elio.jianyu.domain.withinLifeQuestionBudget
 import com.elio.lifearchive.core.document.DocumentAnalyzer
+import com.elio.lifearchive.domain.notes.KnowledgeHit
 import com.elio.lifearchive.domain.notes.KnowledgeQuery
+import com.elio.lifearchive.domain.notes.KnowledgeSearchMode
 import com.elio.lifearchive.domain.notes.LibraryRepository
 import com.elio.lifearchive.domain.notes.NoteId
 import com.elio.lifearchive.domain.notes.NoteKind
 import com.elio.lifearchive.domain.notes.NoteResult
+import com.elio.lifearchive.domain.notes.NoteSnapshot
 import com.elio.lifearchive.domain.notes.NotesRepository
 import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
@@ -33,12 +38,31 @@ internal class LifeKnowledgeAdapter(
         val listing = library.searchKnowledge(KnowledgeQuery(query.text, query.topic, kind, query.tag))
         if (listing !is NoteResult.Success) return LifeKnowledgeResult.Unavailable
         return with(listing.value) {
-            LifeKnowledgeResult.Found(hits.map { hit ->
-                LifeKnowledgeHit(hit.note.id.value, hit.note.version.value, hit.title, hit.note.path.value,
-                    hit.excerpt, hit.offset)
-            }, total, topics, tags, pendingIndex)
+            LifeKnowledgeResult.Found(hits.map { it.toLifeHit() }, total, topics, tags, pendingIndex)
         }
     }
+
+    override suspend fun suggest(question: String, selected: List<LifeExcerpt>): LifeSuggestions {
+        val epoch = notes.knowledgeEpoch
+        val listing = library.searchKnowledge(KnowledgeQuery(question, mode = KnowledgeSearchMode.QUESTION))
+        if (listing !is NoteResult.Success) return LifeSuggestions.Unavailable
+        val usedNotes = selected.mapTo(mutableSetOf()) { it.citation.noteId }
+        val suggestions = mutableListOf<LifeExcerpt>()
+        for (candidate in listing.value.hits) {
+            if (usedNotes.size >= 4 || selected.size + suggestions.size >= 6) break
+            if (candidate.note.id.value in usedNotes) continue
+            val suggestion = excerpt(candidate.toLifeHit(), preferBody = true) ?: continue
+            if ((selected + suggestions + suggestion).withinLifeQuestionBudget(question)) {
+                usedNotes += suggestion.citation.noteId
+                suggestions += suggestion
+            }
+        }
+        if (notes.knowledgeEpoch != epoch) return LifeSuggestions.Unavailable
+        return LifeSuggestions.Found(suggestions, listing.value.pendingIndex)
+    }
+
+    private fun KnowledgeHit.toLifeHit() = LifeKnowledgeHit(note.id.value, note.version.value, title,
+        note.path.value, excerpt, offset)
 
     override suspend fun open(hit: LifeKnowledgeHit): OpenLifeNote {
         val result = library.metadata(NoteId(hit.noteId))
@@ -52,14 +76,27 @@ internal class LifeKnowledgeAdapter(
         }
     }
 
-    override suspend fun excerpt(hit: LifeKnowledgeHit): LifeExcerpt? = withContext(Dispatchers.Default) {
+    override suspend fun excerpt(hit: LifeKnowledgeHit): LifeExcerpt? = excerpt(hit, preferBody = false)
+
+    private suspend fun excerpt(hit: LifeKnowledgeHit, preferBody: Boolean): LifeExcerpt? = withContext(Dispatchers.Default) {
         val epoch = notes.knowledgeEpoch
         val snapshot = (notes.read(NoteId(hit.noteId)) as? NoteResult.Success)?.value ?: return@withContext null
         if (snapshot.summary.version.value != hit.version || notes.knowledgeEpoch != epoch) return@withContext null
+        paragraphExcerpt(snapshot, hit.title, hit.offset, preferBody, epoch)
+    }
+
+    private fun paragraphExcerpt(snapshot: NoteSnapshot, title: String, offset: Int?, preferBody: Boolean, epoch: Long): LifeExcerpt? {
         val raw = snapshot.document.text
         val body = bodyStart(raw)
-        if (body >= raw.length) return@withContext null
-        val focus = (hit.offset ?: body).coerceIn(body, raw.lastIndex)
+        if (body >= raw.length) return null
+        val initialFocus = (offset ?: body).coerceIn(body, raw.lastIndex)
+        // 标题命中优先预览标题下的正文，正文命中仍使用原文中的匹配位置。
+        val firstText = if (preferBody) raw.indexOfFirstContent(initialFocus) else initialFocus
+        val focus = if (preferBody && raw[firstText] == '#') {
+            val nextLine = raw.indexOf('\n', firstText).takeIf { it >= 0 && it < raw.lastIndex }
+            val nextText = nextLine?.let { raw.indexOfFirstContent(it + 1) }
+            nextText?.takeUnless { raw[it].isWhitespace() || raw[it] == '#' } ?: firstText
+        } else firstText
         val separators = paragraphBreak.findAll(raw, body)
         val startOfParagraph = separators.takeWhile { it.range.last < focus }.lastOrNull()?.range?.last?.plus(1) ?: body
         val endOfParagraph = paragraphBreak.find(raw, focus + 1)?.range?.first ?: raw.length
@@ -67,12 +104,19 @@ internal class LifeKnowledgeAdapter(
         if (raw[start].isLowSurrogate()) start++
         var end = (start + 500).coerceAtMost(endOfParagraph)
         if (end > start && raw[end - 1].isHighSurrogate()) end--
-        if (end <= start) return@withContext null
-        val title = hit.title.replace(whitespace, " ").trim().take(120).ifBlank { "Life 笔记" }
-        val citation = LifeCitation(hit.noteId, hit.version, title, start, end, hash(raw.substring(start, end)))
-        val bodyText = excerptText(raw, start, end)
-        if (bodyText.isBlank()) null else LifeExcerpt(citation, bodyText, epoch)
+        return buildExcerpt(snapshot, title, start, end, epoch)
     }
+
+    private fun buildExcerpt(snapshot: NoteSnapshot, title: String, start: Int, end: Int, epoch: Long): LifeExcerpt? {
+        if (end - start !in 1..500) return null
+        val raw = snapshot.document.text
+        val label = title.replace(whitespace, " ").trim().take(120).trimEnd { it.isHighSurrogate() }.ifBlank { "Life 笔记" }
+        val citation = LifeCitation(snapshot.summary.id.value, snapshot.summary.version.value, label, start, end, hash(raw.substring(start, end)))
+        val bodyText = excerptText(raw, start, end)
+        return if (bodyText.isBlank()) null else LifeExcerpt(citation, bodyText, epoch)
+    }
+
+    private fun String.indexOfFirstContent(from: Int): Int = (from..lastIndex).firstOrNull { !this[it].isWhitespace() } ?: from
 
     override suspend fun validate(excerpts: List<LifeExcerpt>): Boolean = withContext(Dispatchers.Default) {
         val epoch = notes.knowledgeEpoch

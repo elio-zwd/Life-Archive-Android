@@ -19,6 +19,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowLog
+import org.robolectric.shadows.ShadowToast
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = LifeArchiveApplication::class)
@@ -117,6 +118,65 @@ class BusinessHostUiTest {
         compose.waitUntil(15_000) { compose.onAllNodesWithText("生成失败").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("dialog_message_list").performScrollToNode(hasText("只问本轮的问题"))
         compose.onNodeWithText("只问本轮的问题").assertIsDisplayed()
+    }
+
+    @Test fun automaticLifeSearchRequiresConfirmationAndAllowsOrdinarySend() {
+        compose.waitUntil(30_000) { compose.onAllNodesWithTag("new-note").fetchSemanticsNodes().isNotEmpty() }
+        runBlocking {
+            val notes = compose.activity.notes
+            check(notes.create("验收/个人笔记/网络设置.md", RawDocument(
+                "---\nunknown: 不发送的属性\n---\n# 访客网络隔离\n\n打开隔离开关。 ![[不要发送的附件.png]]",
+            )) is NoteResult.Committed)
+            check(notes.create("验收/个人笔记/补充资料.md", RawDocument("# 演示增选资料\n\n手动加入的补充说明。")) is NoteResult.Committed)
+        }
+        focusWindow()
+        switchTo("JIANYU")
+        compose.waitUntil(30_000) { compose.onAllNodesWithTag("chat_input").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithContentDescription("添加功能").performClick()
+        compose.onNodeWithText("选择资料").performClick()
+        compose.waitUntil(15_000) { compose.onAllNodesWithText("自动找 Life 资料").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("自动找 Life 资料").assertIsOff().performClick().assertIsOn()
+        compose.onNodeWithText("取消").performClick()
+
+        val input = compose.onNodeWithTag("chat_input")
+        val question = "家里访客网络隔离怎么开启？"
+        fun preview(text: String) {
+            input.performTextReplacement(text)
+            compose.onNodeWithContentDescription("发送").performClick()
+            compose.waitUntil(15_000) { compose.onAllNodesWithText("确认发送 Life 资料").fetchSemanticsNodes().isNotEmpty() }
+        }
+
+        preview(question)
+        compose.onNodeWithText("模型 · Gemini", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("打开隔离开关。").assertIsDisplayed()
+        compose.onNodeWithText("不发送的属性", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("不要发送的附件", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("移除此片段").performScrollTo().performClick()
+        compose.onNodeWithText("确认并发送").assertDoesNotExist()
+        compose.onNodeWithText("返回").performClick()
+        input.assertTextContains(question, substring = true)
+
+        val noAnswer = "火星轨道交会校准在哪里？"
+        preview(noAnswer)
+        compose.onNodeWithText("没有找到可自动引用的 Life 片段。").assertIsDisplayed()
+        compose.onNodeWithText("改为普通发送").performScrollTo().performClick()
+        compose.waitUntil(10_000) { ShadowToast.getTextOfLatestToast()?.contains("没有可用的 API 密钥") == true }
+        compose.onNodeWithText("返回").performClick()
+        input.assertTextContains(noAnswer, substring = true)
+
+        preview(question)
+        compose.onNodeWithText("增选 Life 片段").performScrollTo().performClick()
+        compose.onNodeWithText("搜索标题或正文").performTextInput("手动加入的补充说明")
+        compose.waitUntil(15_000) { compose.onAllNodesWithText("演示增选资料").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("演示增选资料").performClick()
+        compose.onNodeWithText("选入本轮").performClick()
+        compose.waitUntil(15_000) { compose.onAllNodesWithText("完成选择").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("完成选择").performClick()
+        compose.onNodeWithText("手动加入的补充说明。").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("确认并发送").performClick()
+        compose.waitUntil(15_000) { compose.onAllNodesWithText("生成失败").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("dialog_message_list").performScrollToNode(hasText(question))
+        compose.onNodeWithText(question).assertIsDisplayed()
     }
 
     @Test fun lifeCitation() {

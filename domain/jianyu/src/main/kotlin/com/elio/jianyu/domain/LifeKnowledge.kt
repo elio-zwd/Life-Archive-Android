@@ -32,6 +32,11 @@ sealed interface LifeKnowledgeResult {
     data object Unavailable : LifeKnowledgeResult
 }
 
+sealed interface LifeSuggestions {
+    data class Found(val excerpts: List<LifeExcerpt>, val pendingIndex: Int) : LifeSuggestions
+    data object Unavailable : LifeSuggestions
+}
+
 enum class OpenLifeNote { OPENED, MISSING, UNAVAILABLE }
 
 /** 只随见域对话保存引用元数据，原片段在手机内按轮读取。 */
@@ -56,9 +61,12 @@ data class LifeQuestion(
     val question: String,
     val excerpts: List<LifeExcerpt>,
 ) {
-    fun withinBudget(): Boolean = question.isNotBlank() && excerpts.withinLifeExcerptBudget() &&
-        question.length + excerpts.sumOf { it.text.length + it.citation.title.length + 16 } <= 24_000
+    fun withinBudget(): Boolean = excerpts.withinLifeQuestionBudget(question)
 }
+
+fun List<LifeExcerpt>.withinLifeQuestionBudget(question: String): Boolean =
+    question.isNotBlank() && withinLifeExcerptBudget() &&
+        question.length + sumOf { it.text.length + it.citation.title.length + 16 } <= 24_000
 
 fun List<LifeExcerpt>.withinLifeExcerptBudget(): Boolean = size in 1..6 &&
     map { it.citation.noteId }.distinct().size <= 4 &&
@@ -69,6 +77,7 @@ fun List<LifeExcerpt>.withinLifeExcerptBudget(): Boolean = size in 1..6 &&
 /** Life 持有正文，见域通过此接口获取和复核本轮片段。 */
 interface LifeKnowledge {
     suspend fun search(query: LifeKnowledgeQuery): LifeKnowledgeResult
+    suspend fun suggest(question: String, selected: List<LifeExcerpt>): LifeSuggestions
     suspend fun open(hit: LifeKnowledgeHit): OpenLifeNote
     suspend fun excerpt(hit: LifeKnowledgeHit): LifeExcerpt?
     suspend fun validate(excerpts: List<LifeExcerpt>): Boolean

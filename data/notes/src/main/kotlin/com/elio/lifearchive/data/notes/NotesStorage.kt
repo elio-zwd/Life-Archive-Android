@@ -831,6 +831,7 @@ class NotesStorage private constructor(
         val title: String,
         val score: Int,
         val offset: Int?,
+        val exactShortTerm: Boolean = false,
     )
 
     private fun KnowledgeMatch.originalOffset(): Int? {
@@ -871,6 +872,39 @@ class NotesStorage private constructor(
             }
         }
         return KnowledgeMatch(this, title, score, firstBodyMatch)
+    }
+
+    private fun IndexedLibraryNote.questionMatch(question: KnowledgeQuestion): KnowledgeMatch? {
+        val fileName = record.path.substringAfterLast('/').dropLast(3)
+        val title = analysis.title?.takeIf { it.isNotBlank() }
+            ?: analysis.headings.firstOrNull()?.name?.takeIf { it.isNotBlank() } ?: fileName
+        val bodyStart = DocumentAnalyzer.yaml(raw)?.last?.plus(1) ?: if (raw.startsWith('\uFEFF')) 1 else 0
+        val body = question.match(raw, bodyStart) { start, end ->
+            analysis.links.none { it.start < end && start < it.end } &&
+                analysis.headings.none { it.start < end && start < it.end }
+        }
+        // 同样长的连续命中优先按标题、文件名、标签及正文排序。
+        val heading = analysis.headings.mapNotNull { anchor ->
+            question.match(anchor.name)?.let { (it.length * 10 + 5) to anchor.start }
+        }.maxByOrNull { it.first }
+        val score = maxOf(
+            question.match(title)?.let { it.length * 10 + if (it.wholeText) 18 else 8 } ?: 0,
+            question.match(fileName)?.let { it.length * 10 + if (it.wholeText) 16 else 6 } ?: 0,
+            analysis.tags.maxOfOrNull { tag -> question.match(tag)?.let { it.length * 10 + 4 } ?: 0 } ?: 0,
+            heading?.first ?: 0,
+            body?.let { it.length * 10 } ?: 0,
+        )
+        if (score == 0) {
+            // 两三个字只认完整标题或某一级标签，正文和路径中的短词不足以触发推荐。
+            val shortScore = when {
+                question.shortTitle(title) -> 32
+                analysis.tags.any(question::shortTag) -> 26
+                else -> return null
+            }
+            return KnowledgeMatch(this, title, shortScore, null, exactShortTerm = true)
+        }
+        val offset = if (body != null && body.length * 10 + 10 >= score) body.offset else heading?.second
+        return KnowledgeMatch(this, title, score, offset)
     }
 
     private data class ExcerptSegment(val start: Int, val end: Int, val code: Boolean)
@@ -1195,6 +1229,10 @@ class NotesStorage private constructor(
 
         override val progress: Flow<LibraryProgress?> = activityProgress
         override suspend fun searchKnowledge(query: KnowledgeQuery): NoteResult<KnowledgeListing> = access {
+            val question = if (query.mode == KnowledgeSearchMode.QUESTION) KnowledgeQuestion(query.text) else null
+            if (question?.isEmpty() == true) {
+                return@access NoteResult.Success(KnowledgeListing(emptyList(), 0, emptyList(), emptyList(), 0))
+            }
             val records = state.notes().all().filter { it.deleted == null }
             val projections = index.projections().all().associateBy { it.id }
             analysisCache.keys.retainAll(records.map { "${it.id}:${it.version}" }.toSet())
@@ -1214,16 +1252,25 @@ class NotesStorage private constructor(
                     (query.kind != null && query.kind != placement.kind) ||
                     (selectedTag != null && indexed.analysis.tags.none { NoteOrganization.matches(it, selectedTag) })
                 ) return@mapNotNull null
-                indexed.knowledgeMatch(words)
+                if (question == null) indexed.knowledgeMatch(words)
+                else if (!record.indexPending && projections[record.id]?.version == record.version) indexed.questionMatch(question)
+                else null
             }.sortedWith(compareByDescending<KnowledgeMatch> { it.score }
                 .thenBy { it.indexed.record.pathKey })
+            val candidates = if (question == null) hits else {
+                val closeMatches = hits.takeWhile { hits.first().score - it.score <= 18 }
+                // 多篇只命中同一短词时，要求更长的命中或标题、文件名佐证。
+                if (closeMatches.count { !it.exactShortTerm } > 5) {
+                    closeMatches.filter { it.exactShortTerm || it.score >= 48 }
+                } else closeMatches
+            }
             NoteResult.Success(KnowledgeListing(
-                hits = hits.take(50).map { match ->
+                hits = candidates.take(if (question == null) 50 else 5).map { match ->
                     val note = match.indexed
                     KnowledgeHit(note.record.summary(), match.title,
                         excerpt(note.raw, note.analysis, emptyList(), note.cached, focus = match.offset), match.originalOffset())
                 },
-                total = hits.size,
+                total = candidates.size,
                 topics = (state.notes().topics().map { it.name } + placedTopics.sorted()).distinct(),
                 tags = NoteOrganization.tagTree(tags.toList()),
                 pendingIndex = records.count { it.indexPending || projections[it.id]?.version != it.version },

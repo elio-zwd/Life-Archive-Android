@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -212,9 +213,18 @@ fun DialogScreen(
                         .background(DialogTokens.PageBackground)
                         .imePadding(),
                 ) {
-                    if (uiState.lifeSelectionCount > 0) {
-                        TextButton(onClick = { onEvent(DialogEvent.ClearLifeSelection) }) {
-                            Text("已选 ${uiState.lifeSelectionCount} 个 Life 片段 · 清除")
+                    if (uiState.lifeSelectionCount > 0 || uiState.lifeAutoSearch) {
+                        Row {
+                            if (uiState.lifeSelectionCount > 0) {
+                                TextButton(onClick = { onEvent(DialogEvent.ClearLifeSelection) }) {
+                                    Text("已选 ${uiState.lifeSelectionCount} 个 Life 片段 · 清除")
+                                }
+                            }
+                            if (uiState.lifeAutoSearch) {
+                                TextButton(onClick = { onEvent(DialogEvent.DisableLifeAutoSearch) }) {
+                                    Text("自动找 Life 资料 · 关闭")
+                                }
+                            }
                         }
                     }
                     // 3. 对话编辑器与联网状态 Chip

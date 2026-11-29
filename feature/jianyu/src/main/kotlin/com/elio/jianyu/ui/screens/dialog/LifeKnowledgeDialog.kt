@@ -193,8 +193,11 @@ internal fun LifeSendConfirmation(
     question: LifeQuestion,
     roles: List<SkillRoleUiModel>,
     busy: Boolean,
+    notice: String?,
     onChange: (LifeQuestion) -> Unit,
     onDismiss: () -> Unit,
+    onAdd: () -> Unit,
+    onSendNormally: (() -> Unit)?,
     onConfirm: () -> Unit,
 ) {
     AlertDialog(
@@ -204,7 +207,9 @@ internal fun LifeSendConfirmation(
             Column(Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("模型 · ${question.model.displayName}", style = MaterialTheme.typography.titleSmall)
-                Text("本轮向所选模型发送下面的问题和片段。")
+                notice?.let { Text(it) }
+                if (question.excerpts.isNotEmpty()) Text("本轮向所选模型发送下面的问题和片段。")
+                if (question.excerpts.isNotEmpty() && !question.withinBudget()) Text("请缩短问题或移除部分片段。")
                 if (roles.size > 1) Row(
                     Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -223,12 +228,18 @@ internal fun LifeSendConfirmation(
                         onChange(question.copy(excerpts = question.excerpts.filterIndexed { i, _ -> i != index }))
                     }) { Text("移除此片段") }
                 }
+                TextButton(enabled = !busy, onClick = onAdd) { Text("增选 Life 片段") }
+                if (onSendNormally != null) {
+                    TextButton(enabled = !busy, onClick = onSendNormally) { Text("改为普通发送") }
+                }
             }
         },
         dismissButton = { TextButton(onClick = onDismiss, enabled = !busy) { Text("返回") } },
         confirmButton = {
-            TextButton(onClick = onConfirm, enabled = !busy && question.withinBudget()) {
-                Text(if (busy) "正在复核…" else "确认并发送")
+            if (question.excerpts.isNotEmpty()) {
+                TextButton(onClick = onConfirm, enabled = !busy && question.withinBudget()) {
+                    Text(if (busy) "正在复核…" else "确认并发送")
+                }
             }
         },
     )

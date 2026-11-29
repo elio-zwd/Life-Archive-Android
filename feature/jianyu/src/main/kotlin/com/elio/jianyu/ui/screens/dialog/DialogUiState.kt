@@ -32,6 +32,7 @@ data class DialogUiState(
     val addSkillCatalog: AddSkillCatalogUiModel = AddSkillCatalogUiModel(),
     val isMoreMenuOpen: Boolean = false,
     val lifeSelectionCount: Int = 0,
+    val lifeAutoSearch: Boolean = false,
 ) {
     companion object {
         /**

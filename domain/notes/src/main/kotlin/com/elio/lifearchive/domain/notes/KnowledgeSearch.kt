@@ -5,7 +5,10 @@ data class KnowledgeQuery(
     val topic: String? = null,
     val kind: NoteKind? = null,
     val tag: String? = null,
+    val mode: KnowledgeSearchMode = KnowledgeSearchMode.KEYWORDS,
 )
+
+enum class KnowledgeSearchMode { KEYWORDS, QUESTION }
 
 data class KnowledgeHit(
     val note: NoteSummary,

@@ -7,6 +7,7 @@ import com.elio.jianyu.domain.LifeCitation
  */
 sealed interface DialogEvent {
     object ClearLifeSelection : DialogEvent
+    object DisableLifeAutoSearch : DialogEvent
     data class OpenLifeCitation(val citation: LifeCitation) : DialogEvent
     // 抽屉与浮层控制
     data class SetDrawerOpen(val open: Boolean) : DialogEvent
