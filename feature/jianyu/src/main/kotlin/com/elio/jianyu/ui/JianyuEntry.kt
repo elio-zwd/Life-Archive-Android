@@ -9,6 +9,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.platform.LocalContext
 import com.elio.jianyu.backup.JianyuCompleteOperation
 import com.elio.jianyu.domain.LifeKnowledge
+import com.elio.jianyu.domain.LifeReadingReference
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
@@ -31,6 +32,8 @@ fun JianyuEntry(
     onBottomBarMeasured: (Int) -> Unit,
     onDarkThemeChanged: (Boolean) -> Unit,
     lifeKnowledge: LifeKnowledge? = null,
+    lifeReadingReference: LifeReadingReference? = null,
+    onLifeReadingDismiss: (LifeReadingReference, Boolean) -> Unit = { _, _ -> },
 ) {
     val preferences by session.services.preferences.state.collectAsStateWithLifecycle()
     val backupOperation by session.services.backup.complete.operation.collectAsStateWithLifecycle()
@@ -62,7 +65,8 @@ fun JianyuEntry(
             highContrastText = preferences.highContrastText, spacing = spacingForContentDensity(preferences.contentDensityMode)) {
             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                 JianyuContent(session.conversation, session.services, onTopLevelChanged = onTopLevelChanged,
-                    onBottomBarMeasured = onBottomBarMeasured)
+                    onBottomBarMeasured = onBottomBarMeasured, lifeReadingReference = lifeReadingReference.takeIf { active },
+                    onLifeReadingDismiss = onLifeReadingDismiss)
             }
         }
     }

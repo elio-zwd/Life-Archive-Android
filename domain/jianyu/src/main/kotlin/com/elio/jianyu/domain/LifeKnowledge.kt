@@ -50,7 +50,9 @@ data class LifeCitation(
     val hash: String,
 )
 
-data class LifeExcerpt(val citation: LifeCitation, val text: String, val libraryEpoch: Long)
+data class LifeExcerpt(val citation: LifeCitation, val text: String, val libraryEpoch: Long, val plainText: Boolean = false)
+
+data class LifeReadingReference(val citation: LifeCitation, val libraryEpoch: Long, val plainText: Boolean = false)
 
 data class LifeDialogueTurn(val question: Message, val answer: Message, val citations: List<LifeCitation>)
 
@@ -78,6 +80,7 @@ fun List<LifeExcerpt>.withinLifeExcerptBudget(): Boolean = size in 1..6 &&
 interface LifeKnowledge {
     suspend fun search(query: LifeKnowledgeQuery): LifeKnowledgeResult
     suspend fun suggest(question: String, selected: List<LifeExcerpt>): LifeSuggestions
+    suspend fun readReference(reference: LifeReadingReference): LifeExcerpt?
     suspend fun open(hit: LifeKnowledgeHit): OpenLifeNote
     suspend fun excerpt(hit: LifeKnowledgeHit): LifeExcerpt?
     suspend fun validate(excerpts: List<LifeExcerpt>): Boolean

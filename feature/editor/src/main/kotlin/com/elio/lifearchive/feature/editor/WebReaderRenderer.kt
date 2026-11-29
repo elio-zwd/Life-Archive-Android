@@ -6,6 +6,7 @@ import androidx.compose.runtime.*
 import com.elio.lifearchive.core.document.*
 import com.elio.lifearchive.core.markdown.MarkdownWebView
 import com.elio.lifearchive.core.markdown.MarkdownProtocol
+import com.elio.lifearchive.core.markdown.MarkdownSelection
 import com.elio.lifearchive.domain.notes.*
 import com.elio.lifearchive.core.designsystem.LocalDocumentTheme
 import java.io.ByteArrayInputStream
@@ -14,7 +15,7 @@ import kotlinx.coroutines.flow.collectLatest
 import org.json.JSONArray
 import org.json.JSONObject
 
-data class ReaderServices(val id: NoteId, val notes: NotesRepository, val library: LibraryRepository, val remote: RemoteCacheRepository, val automatic: Boolean, val message: (String) -> Unit, val cache: ReaderCacheRepository? = null, val navigation: ReaderNavigation? = null, val onLoad: (ReaderLoadEvent) -> Unit = {})
+data class ReaderServices(val id: NoteId, val notes: NotesRepository, val library: LibraryRepository, val remote: RemoteCacheRepository, val automatic: Boolean, val message: (String) -> Unit, val cache: ReaderCacheRepository? = null, val navigation: ReaderNavigation? = null, val onSelection: ((String, MarkdownSelection?) -> Unit)? = null, val onLoad: (ReaderLoadEvent) -> Unit = {})
 
 /** 笔记资源与元信息适配层；共用 WebView 不持有笔记服务。 */
 object WebReaderRenderer : ReaderRenderer {
@@ -53,6 +54,17 @@ object WebReaderRenderer : ReaderRenderer {
             onOffset = onOffset,
             onLoad = services.onLoad,
             navigation = services.navigation,
+            selectionActionLabel = "用见域提问",
+            onSelection = services.onSelection?.let { onSelection -> { selection ->
+                if (selection == null) services.message("请选择不超过 500 字的当前笔记正文。")
+                else {
+                    val captured = currentDocument
+                    scope.launch {
+                        val digest = withContext(Dispatchers.Default) { captured.digest }
+                        if (currentDocument.revision == captured.revision) onSelection(digest, selection)
+                    }
+                }
+            } },
             onCacheMessage = { value -> services.cache?.let { ReaderCacheMessages.put(value, it) } ?: false },
             onRequest = request@{ request ->
                 val uri = request.url

@@ -40,8 +40,10 @@ fun MarkdownWebView(
     onOffset: (Int) -> Unit = {},
     onLoad: (MarkdownLoadEvent) -> Unit = {},
     navigation: MarkdownNavigation? = null,
+    selectionActionLabel: String? = null,
+    onSelection: ((MarkdownSelection?) -> Unit)? = null,
 ) = key(documentId) {
-    MarkdownDocumentView(documentId, revision, configuration, initialOffset, onRequest, onAction, onCacheMessage, onOffset, onLoad, navigation)
+    MarkdownDocumentView(documentId, revision, configuration, initialOffset, onRequest, onAction, onCacheMessage, onOffset, onLoad, navigation, selectionActionLabel, onSelection)
 }
 
 @Composable
@@ -56,6 +58,8 @@ private fun MarkdownDocumentView(
     onOffset: (Int) -> Unit,
     onLoad: (MarkdownLoadEvent) -> Unit,
     navigation: MarkdownNavigation?,
+    selectionActionLabel: String?,
+    onSelection: ((MarkdownSelection?) -> Unit)?,
 ) {
     val scope = rememberCoroutineScope()
     val currentRevision by rememberUpdatedState(revision)
@@ -65,6 +69,7 @@ private fun MarkdownDocumentView(
     val currentCache by rememberUpdatedState(onCacheMessage)
     val currentOffset by rememberUpdatedState(onOffset)
     val currentLoad by rememberUpdatedState(onLoad)
+    val currentSelection by rememberUpdatedState(onSelection)
     val initial = remember(documentId) { initialOffset }
     var readyRevision by remember(documentId) { mutableStateOf<String?>(null) }
     var revealed by remember(documentId) { mutableStateOf(false) }
@@ -93,7 +98,7 @@ private fun MarkdownDocumentView(
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { context ->
-                WebView(context).apply {
+                MarkdownSelectionWebView(context).apply {
                     alpha = 0f
                     setBackgroundColor(background.toArgb())
                     settings.javaScriptEnabled = true
@@ -190,11 +195,31 @@ private fun MarkdownDocumentView(
             },
             update = { view ->
                 bindNavigation(view)
+                view.selectionActionLabel = selectionActionLabel
+                view.captureSelection = if (currentSelection == null || selectionActionLabel == null) null else { mode ->
+                    val captured = currentRevision
+                    view.evaluateJavascript("window.readerSelection?.() ?? null") { result ->
+                        if (view.tag != null && captured == currentRevision) {
+                            val selection = runCatching {
+                                val value = JSONObject(result)
+                                val text = value.getString("text")
+                                val start = value.getInt("start")
+                                val end = value.getInt("end")
+                                if (captured == readyRevision && value.getString("revision") == captured &&
+                                    text.length in 1..500 && start >= 0 && end > start) MarkdownSelection(text, start, end) else null
+                            }.getOrNull()
+                            currentSelection?.invoke(selection)
+                        }
+                        mode.finish()
+                    }
+                }
                 view.setBackgroundColor(background.toArgb())
                 if (view.tag != configuration) { view.tag = configuration; view.evaluateJavascript(configurationScript(configuration), null) }
             },
             onRelease = { view ->
                 view.tag = null
+                view.selectionActionLabel = null
+                view.captureSelection = null
                 navigation?.request = null
                 navigation?.jump = null
                 view.stopLoading()

@@ -22,6 +22,8 @@ import android.net.Uri
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.elio.lifearchive.core.backup.BackupEngine
+import com.elio.jianyu.domain.LifeReadingReference
+import com.elio.lifearchive.core.markdown.MarkdownSelection
 import com.elio.lifearchive.core.document.DocumentVersion
 import com.elio.lifearchive.core.document.LibraryPath
 import com.elio.lifearchive.feature.settings.*
@@ -82,6 +84,8 @@ internal fun ArchiveApp(
     onBottomBarMeasured: (Int) -> Unit = {},
     lifeNoteRequest: NoteDestination? = null,
     onLifeNoteOpened: (NoteDestination) -> Unit = {},
+    prepareJianyuReference: (suspend (NoteId, String, MarkdownSelection?) -> LifeReadingReference?)? = null,
+    onAskJianyu: (LifeReadingReference) -> Unit = {},
 ) {
     val backStack = rememberNavBackStack(remember { NotesHome() })
     val scope = rememberCoroutineScope()
@@ -310,6 +314,16 @@ internal fun ArchiveApp(
                             if (backStack.lastOrNull() == key) (detail as? NoteResult.Success)?.value?.let(::openCover)
                         } },
                         onDocumentTheme = ::chooseTheme,
+                        onAskJianyu = prepareJianyuReference?.let { prepare -> { digest, selection ->
+                            scope.launch {
+                                if (backStack.lastOrNull() != key || model.state.value.mode != EditorMode.READ) return@launch
+                                val reference = prepare(NoteId(key.id), digest, selection)
+                                if (backStack.lastOrNull() == key && model.state.value.mode == EditorMode.READ) {
+                                    if (reference != null) onAskJianyu(reference)
+                                    else model.message("无法核对已保存的笔记或选区，请重新选取后再试。")
+                                }
+                            }
+                        } },
                     )
                 }
             }

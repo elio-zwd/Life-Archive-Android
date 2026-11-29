@@ -5,6 +5,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 
 data class MarkdownHeading(val title: String, val level: Int, val offset: Int)
+data class MarkdownSelection(val text: String, val start: Int, val end: Int)
 
 /** 仅暴露原文定位；宿主释放时撤销回调，避免跨文档持有已销毁的 WebView。 */
 class MarkdownNavigation {

@@ -125,7 +125,8 @@ class MainActivity : ComponentActivity() {
                     !state.ready -> Scaffold { Text("正在恢复本地状态…", modifier = androidx.compose.ui.Modifier.padding(it)) }
                     else -> ArchiveApp(notes, preferences, state.preferences, variant.debugControls, library, remote, backup, readerCache, sync,
                         onSwitcherAvailabilityChanged = onSwitcher, onBottomBarMeasured = onBottomBar,
-                        lifeNoteRequest = lifeNote, onLifeNoteOpened = businessHost::consumeLifeNote)
+                        lifeNoteRequest = lifeNote, onLifeNoteOpened = businessHost::consumeLifeNote,
+                        prepareJianyuReference = knowledge::prepareReading, onAskJianyu = businessHost::askFromLife)
                 }
               }
             }

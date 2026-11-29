@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.viewModelScope
+import com.elio.jianyu.domain.LifeReadingReference
 import com.elio.jianyu.runtime.*
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
@@ -37,6 +38,8 @@ internal class BusinessHostViewModel @Inject constructor(
     val jianyu = jianyuMutable.asStateFlow()
     private val lifeNoteMutable = MutableStateFlow<NoteDestination?>(null)
     val lifeNote = lifeNoteMutable.asStateFlow()
+    private val readingReferenceMutable = MutableStateFlow<LifeReadingReference?>(null)
+    val readingReference = readingReferenceMutable.asStateFlow()
     private val runtime by lazy(LazyThreadSafetyMode.NONE) { runtimeProvider.get() }
     private var observer: Job? = null
     private var initialization: Job? = null
@@ -47,7 +50,7 @@ internal class BusinessHostViewModel @Inject constructor(
     fun select(business: Business) {
         savedState[SELECTED] = business.name
         selectedMutable.value = business
-        if (business == Business.JIANYU) ensureJianyu()
+        if (business == Business.JIANYU) ensureJianyu() else readingReferenceMutable.value = null
     }
 
     fun retryJianyu() = ensureJianyu(retry = true)
@@ -67,6 +70,16 @@ internal class BusinessHostViewModel @Inject constructor(
 
     fun consumeLifeNote(request: NoteDestination) {
         lifeNoteMutable.compareAndSet(request, null)
+    }
+
+    fun askFromLife(reference: LifeReadingReference) {
+        if (selected.value != Business.LIFE) return
+        readingReferenceMutable.value = reference
+        select(Business.JIANYU)
+    }
+
+    fun dismissReadingReference(reference: LifeReadingReference, backToLife: Boolean) {
+        if (readingReferenceMutable.compareAndSet(reference, null) && backToLife) select(Business.LIFE)
     }
 
     private fun ensureJianyu(retry: Boolean = false) {

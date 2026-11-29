@@ -34,6 +34,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -55,6 +56,7 @@ import com.elio.jianyu.ui.lifecycle.sessionViewModel as viewModel
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.elio.jianyu.JianyuServices as JianyuAppRuntime
+import com.elio.jianyu.domain.LifeReadingReference
 import com.elio.jianyu.skill.catalog.OfficialSkillCatalogRuntimeResult
 import com.elio.jianyu.skill.catalog.OfficialSkillUseRequest
 import com.elio.jianyu.ui.automation.JianyuAutomationTags
@@ -97,8 +99,13 @@ fun JianyuContent(
     onOfficialSkillUseRequested: (OfficialSkillUseRequest) -> Unit = {},
     onTopLevelChanged: (Boolean) -> Unit = {},
     onBottomBarMeasured: (Int) -> Unit = {},
+    lifeReadingReference: LifeReadingReference? = null,
+    onLifeReadingDismiss: (LifeReadingReference, Boolean) -> Unit = { _, _ -> },
 ) {
     val currentSessionId by viewModel.currentSessionId.collectAsStateWithLifecycle()
+    val currentReadingReference by rememberUpdatedState(lifeReadingReference)
+    val dismissReadingReference by rememberUpdatedState(onLifeReadingDismiss)
+    val dialogStateOwner = LocalViewModelStoreOwner.current
 
     var dialogDetailVisible by remember { mutableStateOf(false) }
     val navController = rememberNavController()
@@ -123,6 +130,12 @@ fun JianyuContent(
         if (currentRoutePattern != null && !initialIntentHandled) {
             initialIntentHandled = true
             hostActivity?.intent?.let(navController::handleDeepLink)
+        }
+    }
+    LaunchedEffect(lifeReadingReference, currentRoutePattern) {
+        if (lifeReadingReference != null && currentRoutePattern != null && currentDestination != AppDestination.HOME) {
+            // 阅读页带入资料属于临时跳转，保留见域原来的页面栈供返回。
+            navController.navigate(AppDestination.HOME.launchRoute) { launchSingleTop = true }
         }
     }
     val contentWindowInsets = WindowInsets(0, 0, 0, 0)
@@ -159,6 +172,9 @@ fun JianyuContent(
                             readingRepository = appRuntime.readingState,
                             onDetailChanged = { dialogDetailVisible = it },
                             viewModel = viewModel,
+                            lifeReadingReference = currentReadingReference,
+                            onLifeReadingDismiss = dismissReadingReference,
+                            dialogStateOwner = dialogStateOwner,
                             officialSkillCatalog = (
                                 appRuntime.officialSkillCatalogRuntimeResult
                                     as? OfficialSkillCatalogRuntimeResult.Success

@@ -36,6 +36,7 @@ internal fun DualBusinessHost(
 ) {
     val selected by model.selected.collectAsStateWithLifecycle()
     val jianyu by model.jianyu.collectAsStateWithLifecycle()
+    val readingReference by model.readingReference.collectAsStateWithLifecycle()
     val position by positions.positions.collectAsStateWithLifecycle(SwitchPosition())
     val holder = rememberSaveableStateHolder()
     var lifeSwitchAllowed by remember { mutableStateOf(false) }
@@ -93,7 +94,8 @@ internal fun DualBusinessHost(
                             JianyuEntry(ready.session, selected == Business.JIANYU,
                                 onTopLevelChanged = { jianyuSwitchAllowed = it },
                                 onBottomBarMeasured = { jianyuBar = it }, onDarkThemeChanged = { jianyuDark = it },
-                                lifeKnowledge = lifeKnowledge)
+                                lifeKnowledge = lifeKnowledge, lifeReadingReference = readingReference,
+                                onLifeReadingDismiss = { reference, backToLife -> model.dismissReadingReference(reference, backToLife) })
                         }
                     }
                 }

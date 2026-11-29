@@ -1,9 +1,15 @@
 package com.elio.lifearchive
 
 import androidx.compose.ui.test.*
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.lifecycle.ViewModelProvider
+import com.elio.jianyu.ui.AppTestTags
+import com.elio.jianyu.ui.navigation.AppDestination
 import com.elio.lifearchive.core.designsystem.colors
 import com.elio.lifearchive.core.document.RawDocument
+import com.elio.lifearchive.core.document.documentDigest
+import com.elio.lifearchive.core.markdown.MarkdownSelection
 import com.elio.lifearchive.domain.notes.NoteResult
 import com.elio.jianyu.domain.LifeKnowledgeQuery
 import com.elio.jianyu.domain.LifeKnowledgeResult
@@ -208,6 +214,71 @@ class BusinessHostUiTest {
             assertTrue(navigation.expectedVersion == moved.summary.version.value)
             library.trash(moved.summary.id, moved.summary.version)
             assertTrue(adapter.open(preview.citation) == OpenLifeNote.MISSING)
+        }
+    }
+
+    @Test fun lifeReaderAsksJianyuWithoutReplacingTheDraftOrReader() {
+        compose.waitUntil(30_000) { compose.onAllNodesWithTag("new-note").fetchSemanticsNodes().isNotEmpty() }
+        val host = ViewModelProvider(compose.activity)[BusinessHostViewModel::class.java]
+        val note = runBlocking {
+            (compose.activity.notes.create("学习研究/个人笔记/阅读提问验收.md", RawDocument(
+                "# 阅读资料\n\n正文是本次手动带入的资料。 ![[排除的附件.png]]",
+            )) as NoteResult.Committed).value
+        }
+        focusWindow()
+        switchTo("JIANYU")
+        compose.waitUntil(30_000) { compose.onAllNodesWithTag("chat_input").fetchSemanticsNodes().isNotEmpty() }
+        val input = compose.onNodeWithTag("chat_input")
+        input.performTextInput("之前在见域写的草稿")
+        val mine = compose.onNodeWithTag(AppTestTags.destination(AppDestination.MINE))
+        mine.performClick().assertIsSelected()
+        compose.runOnIdle { host.openLifeNote(NoteDestination(note.summary.id.value)) }
+        fun startFromReader() {
+            compose.waitUntil(15_000) { compose.onAllNodesWithText("阅读提问验收").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithContentDescription("更多").performClick()
+            compose.onNodeWithText("用见域提问").performClick()
+            try {
+                compose.waitUntil(10_000) { compose.onAllNodesWithText("正文是本次手动带入的资料。").fetchSemanticsNodes().isNotEmpty() }
+            } catch (failure: ComposeTimeoutException) {
+                val texts = compose.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.Text), useUnmergedTree = true)
+                    .fetchSemanticsNodes().map { it.config[SemanticsProperties.Text] }.distinct()
+                throw AssertionError("阅读提问未到达预览。业务=${host.selected.value}，待处理=${host.readingReference.value != null}，显示=$texts", failure)
+            }
+        }
+        startFromReader()
+        compose.onNodeWithText("排除的附件", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("返回 Life").performClick()
+        startFromReader()
+        compose.onNodeWithText("选入本轮").performClick()
+        input.assertTextContains("之前在见域写的草稿", substring = true)
+        compose.onNodeWithContentDescription("发送").performClick()
+        compose.onNodeWithText("确认发送 Life 资料").assertIsDisplayed()
+        compose.onNodeWithText("正文是本次手动带入的资料。").assertIsDisplayed()
+        compose.onNodeWithText("返回").performClick()
+        compose.runOnIdle { compose.activity.onBackPressedDispatcher.onBackPressed() }
+        mine.assertIsSelected()
+    }
+
+    @Test fun lifeReaderSelectionRequiresAUniqueCurrentSavedSourceRange() {
+        compose.waitUntil(30_000) { compose.onAllNodesWithTag("new-note").fetchSemanticsNodes().isNotEmpty() }
+        val notes = compose.activity.notes
+        val adapter = LifeKnowledgeAdapter(compose.activity.library, notes) {}
+        runBlocking {
+            val raw = "---\ntitle: 合成笔记\n---\n\n前缀 **精确选择**一段，后缀不应带入。\n\n不应匹配，不应匹配。"
+            val note = (notes.create("选区验收.md", RawDocument(raw)) as NoteResult.Committed).value
+            val id = note.summary.id
+            val start = raw.indexOf("前缀")
+            val end = raw.indexOf("\n\n不应")
+            val selection = MarkdownSelection("精确选择一段", start, end)
+            val reference = checkNotNull(adapter.prepareReading(id, documentDigest(raw), selection))
+            val excerpt = checkNotNull(adapter.readReference(reference))
+            assertTrue(excerpt.text == "精确选择一段")
+            assertTrue(adapter.validate(listOf(excerpt)))
+            assertTrue(adapter.prepareReading(id, documentDigest(raw), MarkdownSelection("不应匹配", end + 2, raw.length)) == null)
+            assertTrue(adapter.prepareReading(id, documentDigest(raw), MarkdownSelection("合成笔记", 0, start)) == null)
+            assertTrue(adapter.prepareReading(id, documentDigest(raw + "未保存"), selection) == null)
+            check(notes.save(id, note.summary.version, RawDocument(raw + "\n\n另一段")) is NoteResult.Committed)
+            assertTrue(adapter.readReference(reference) == null)
         }
     }
 

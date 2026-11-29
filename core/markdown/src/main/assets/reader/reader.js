@@ -60,7 +60,7 @@ function safeContent(html) {
   inert.content.querySelectorAll('source[src],image[href],image[xlink\\:href]').forEach(node => node.remove());
   inert.content.querySelectorAll('[style]').forEach(node => { if (/url\s*\(|@import/i.test(node.getAttribute('style'))) node.removeAttribute('style'); });
   // 输入先进入 DOMPurify，任何笔记 HTML 都不能在清理前插入页面。
-  return DOMPurify.sanitize(inert.innerHTML, { ADD_ATTR: ['data-target', 'data-source', 'data-tex', 'data-display', 'data-embed'], ADD_TAGS: ['details', 'summary'], FORBID_TAGS: ['script', 'style', 'iframe', 'form', 'object', 'embed'], FORBID_ATTR: ['srcset'] });
+  return DOMPurify.sanitize(inert.innerHTML, { ADD_ATTR: ['data-target', 'data-source', 'data-source-end', 'data-tex', 'data-display', 'data-embed'], ADD_TAGS: ['details', 'summary'], FORBID_TAGS: ['script', 'style', 'iframe', 'form', 'object', 'embed'], FORBID_ATTR: ['srcset'] });
 }
 function preparedMedia(node, context) {
   return new Promise((resolve, reject) => {
@@ -370,6 +370,21 @@ window.readerOffset = () => {
   return Number(visible.find(n => n.getBoundingClientRect().top >= -20)?.dataset.source || visible[0]?.dataset.source || previous?.dataset.source || 0);
 };
 // 目录只读取当前根文档标题，定位使用投影携带的原文偏移。
+window.readerSelection = () => {
+  const selection = window.getSelection();
+  if (fragment || !window.readerReady || !selection || selection.isCollapsed || selection.rangeCount !== 1) return null;
+  const text = selection.toString().trim();
+  if (!text || text.length > 500) return null;
+  const range = selection.getRangeAt(0);
+  const exclusions = '.properties,.embedded-note,.footnotes';
+  const anchor = node => (node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement)?.closest('[data-source][data-source-end]');
+  const first = anchor(range.startContainer), last = anchor(range.endContainer);
+  if (!first || !last || !content.contains(first) || !content.contains(last)) return null;
+  if (first.closest(exclusions) || last.closest(exclusions) || [...content.querySelectorAll(exclusions)].some(node => range.intersectsNode(node))) return null;
+  const start = Number(first.dataset.source), end = Number(last.dataset.sourceEnd);
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start) return null;
+  return { text, start, end, revision: window.readerRevision };
+};
 window.readerOutline = () => [...content.querySelectorAll('h1[data-source],h2[data-source],h3[data-source],h4[data-source],h5[data-source],h6[data-source]')]
   .filter(node => !node.closest('.embedded-note'))
   .map(node => ({ title: node.textContent.trim().slice(0, 256), level: Number(node.tagName.slice(1)), offset: Number(node.dataset.source) }))

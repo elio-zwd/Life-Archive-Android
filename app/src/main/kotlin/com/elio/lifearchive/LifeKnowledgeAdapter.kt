@@ -7,10 +7,13 @@ import com.elio.jianyu.domain.LifeKnowledgeHit
 import com.elio.jianyu.domain.LifeKnowledgeQuery
 import com.elio.jianyu.domain.LifeKnowledgeResult
 import com.elio.jianyu.domain.LifeNoteKind
+import com.elio.jianyu.domain.LifeReadingReference
 import com.elio.jianyu.domain.LifeSuggestions
 import com.elio.jianyu.domain.OpenLifeNote
 import com.elio.jianyu.domain.withinLifeQuestionBudget
 import com.elio.lifearchive.core.document.DocumentAnalyzer
+import com.elio.lifearchive.core.document.documentDigest
+import com.elio.lifearchive.core.markdown.MarkdownSelection
 import com.elio.lifearchive.domain.notes.KnowledgeHit
 import com.elio.lifearchive.domain.notes.KnowledgeQuery
 import com.elio.lifearchive.domain.notes.KnowledgeSearchMode
@@ -40,6 +43,35 @@ internal class LifeKnowledgeAdapter(
         return with(listing.value) {
             LifeKnowledgeResult.Found(hits.map { it.toLifeHit() }, total, topics, tags, pendingIndex)
         }
+    }
+
+    internal suspend fun prepareReading(noteId: NoteId, digest: String, selection: MarkdownSelection?): LifeReadingReference? =
+        withContext(Dispatchers.Default) {
+            val epoch = notes.knowledgeEpoch
+            val snapshot = (notes.read(noteId) as? NoteResult.Success)?.value ?: return@withContext null
+            val raw = snapshot.document.text
+            if (documentDigest(raw) != digest || notes.knowledgeEpoch != epoch) return@withContext null
+            val analysis = DocumentAnalyzer.analyze(raw)
+            val title = analysis.title ?: analysis.headings.firstOrNull()?.name ?: snapshot.summary.path.value.substringAfterLast('/').dropLast(3)
+            val excerpt = if (selection == null) paragraphExcerpt(snapshot, title, offset = null, preferBody = true, epoch = epoch)
+            else {
+                val range = selectionRange(raw, selection) ?: return@withContext null
+                buildExcerpt(snapshot, title, range.first, range.last + 1, epoch, plainText = true)
+            }
+            excerpt?.let { LifeReadingReference(it.citation, epoch, it.plainText) }
+        }
+
+    override suspend fun readReference(reference: LifeReadingReference): LifeExcerpt? = withContext(Dispatchers.Default) {
+        val epoch = notes.knowledgeEpoch
+        if (epoch != reference.libraryEpoch) return@withContext null
+        val citation = reference.citation
+        val snapshot = (notes.read(NoteId(citation.noteId)) as? NoteResult.Success)?.value ?: return@withContext null
+        val raw = snapshot.document.text
+        if (snapshot.summary.version.value != citation.version || !matches(raw, citation, citation.start, bodyStart(raw)) || notes.knowledgeEpoch != epoch) {
+            return@withContext null
+        }
+        excerptText(raw, citation.start, citation.end, reference.plainText).takeIf(String::isNotBlank)
+            ?.let { LifeExcerpt(citation, it, epoch, reference.plainText) }
     }
 
     override suspend fun suggest(question: String, selected: List<LifeExcerpt>): LifeSuggestions {
@@ -107,13 +139,35 @@ internal class LifeKnowledgeAdapter(
         return buildExcerpt(snapshot, title, start, end, epoch)
     }
 
-    private fun buildExcerpt(snapshot: NoteSnapshot, title: String, start: Int, end: Int, epoch: Long): LifeExcerpt? {
+    private fun buildExcerpt(snapshot: NoteSnapshot, title: String, start: Int, end: Int, epoch: Long, plainText: Boolean = false): LifeExcerpt? {
         if (end - start !in 1..500) return null
         val raw = snapshot.document.text
         val label = title.replace(whitespace, " ").trim().take(120).trimEnd { it.isHighSurrogate() }.ifBlank { "Life 笔记" }
         val citation = LifeCitation(snapshot.summary.id.value, snapshot.summary.version.value, label, start, end, hash(raw.substring(start, end)))
-        val bodyText = excerptText(raw, start, end)
-        return if (bodyText.isBlank()) null else LifeExcerpt(citation, bodyText, epoch)
+        val bodyText = excerptText(raw, start, end, plainText)
+        return if (bodyText.isBlank()) null else LifeExcerpt(citation, bodyText, epoch, plainText)
+    }
+
+    private fun selectionRange(raw: String, selection: MarkdownSelection): IntRange? {
+        val start = selection.start
+        val end = selection.end
+        if (start !in bodyStart(raw) until raw.length || end !in start + 1..raw.length || selection.text.length !in 1..500) return null
+        val source = maskedExcerpt(raw, start, end, plainText = true)
+        val offsets = IntArray(source.length)
+        fun normalized(value: String, map: IntArray? = null): String = buildString {
+            value.forEachIndexed { index, char ->
+                if (char == FORMAT_MARKER) return@forEachIndexed
+                if (char.isWhitespace() && (isEmpty() || last() == ' ')) return@forEachIndexed
+                map?.set(length, index)
+                append(if (char.isWhitespace()) ' ' else char)
+            }
+        }.trimEnd()
+        val key = normalized(selection.text)
+        if (key.isEmpty()) return null
+        val normalized = normalized(source, offsets)
+        val at = normalized.indexOf(key)
+        if (at < 0 || normalized.indexOf(key, at + 1) >= 0) return null
+        return (start + offsets[at])..(start + offsets[at + key.lastIndex])
     }
 
     private fun String.indexOfFirstContent(from: Int): Int = (from..lastIndex).firstOrNull { !this[it].isWhitespace() } ?: from
@@ -127,7 +181,7 @@ internal class LifeKnowledgeAdapter(
             val note = snapshots[NoteId(citation.noteId)] ?: return@all false
             val raw = note.document.text
             note.summary.version.value == citation.version && matches(raw, citation, citation.start, bodyStart(raw)) &&
-                excerpt.text == excerptText(raw, citation.start, citation.end)
+                excerpt.text == excerptText(raw, citation.start, citation.end, excerpt.plainText)
         }
         verified && notes.knowledgeEpoch == epoch
     }
@@ -160,7 +214,10 @@ internal class LifeKnowledgeAdapter(
             length <= raw.length - start && hash(raw.substring(start, start + length.toInt())) == citation.hash
     }
 
-    private fun excerptText(raw: String, start: Int, end: Int): String {
+    private fun excerptText(raw: String, start: Int, end: Int, plainText: Boolean): String =
+        maskedExcerpt(raw, start, end, plainText).replace(FORMAT_MARKER.toString(), "").replace(whitespace, " ").trim()
+
+    private fun maskedExcerpt(raw: String, start: Int, end: Int, plainText: Boolean): String {
         // 在完整行上识别嵌入与链接，再按原文偏移截取，防止截断后留下附件或链接地址。
         val lineStart = raw.lastIndexOf('\n', start - 1) + 1
         val lineEnd = raw.indexOf('\n', end).takeIf { it >= 0 } ?: raw.length
@@ -172,7 +229,15 @@ internal class LifeKnowledgeAdapter(
         DocumentAnalyzer.analyze(lineText).links.forEach { link ->
             for (i in link.start.coerceAtLeast(0) until link.end.coerceAtMost(masked.size)) masked[i] = ' '
         }
-        return String(masked, start - lineStart, end - start).replace(whitespace, " ").trim()
+        if ("<!--" in raw || "%%" in raw) hiddenComments.findAll(raw).takeWhile { it.range.first < lineEnd }.forEach { match ->
+            for (index in maxOf(lineStart, match.range.first)..minOf(lineEnd - 1, match.range.last)) masked[index - lineStart] = ' '
+        }
+        if (plainText) inlineFormatting.findAll(lineText).forEach { match ->
+            val opener = requireNotNull(match.groups[1]).range
+            val closer = match.range.last - opener.count() + 1..match.range.last
+            for (index in opener + closer) if (masked[index] != ' ') masked[index] = FORMAT_MARKER
+        }
+        return String(masked, start - lineStart, end - start)
     }
 
     private fun bodyStart(raw: String): Int =
@@ -182,8 +247,11 @@ internal class LifeKnowledgeAdapter(
         .digest(text.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
 
     private companion object {
+        const val FORMAT_MARKER = '\u0000'
         val paragraphBreak = Regex("""\r?\n[ \t]*\r?\n|(?m:(?=^#{1,6}[ \t]))""")
         val whitespace = Regex("""\s+""")
+        val hiddenComments = Regex("""(?s)<!--.*?-->|%%.*?%%""")
+        val inlineFormatting = Regex("""(?<!\\)(\*\*|__|~~|`+|\*|_)(?=\S).+?(?<=\S)\1""")
         val omittedContent = Regex(
             """(?i)!\[\[[^\]\r\n]*]]|!?\[[^\]\r\n]*]\((?:[^()\r\n]|\([^()\r\n]*\))*\)|!?\[[^\]\r\n]*]\[[^\]\r\n]*]|<[^>]*>|(?:https?|file|content)://[^\s<>]+""",
         )

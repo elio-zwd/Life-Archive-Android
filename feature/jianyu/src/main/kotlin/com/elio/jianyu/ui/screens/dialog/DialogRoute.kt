@@ -15,8 +15,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.ViewModelStoreOwner
+import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import com.elio.jianyu.ui.lifecycle.sessionCoroutineScope as rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -42,6 +46,7 @@ import androidx.compose.ui.semantics.Role
 import com.elio.jianyu.domain.ContextSourceType
 import com.elio.jianyu.domain.LifeExcerpt
 import com.elio.jianyu.domain.LifeQuestion
+import com.elio.jianyu.domain.LifeReadingReference
 import com.elio.jianyu.domain.LifeSuggestions
 import com.elio.jianyu.domain.OpenLifeNote
 import com.elio.jianyu.domain.withinLifeExcerptBudget
@@ -56,6 +61,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
 
 private data class LifePreview(val question: LifeQuestion, val automatic: Boolean = false, val notice: String? = null)
+private data class LifeReadingPreview(val excerpt: LifeExcerpt?)
 
 /**
  * 见域「对话」页面 Route 桥接层。
@@ -73,6 +79,9 @@ fun DialogRoute(
     officialSkillCatalog: OfficialSkillCatalog? = null,
     modifier: Modifier = Modifier,
     initialUiState: DialogUiState = DialogUiState(),
+    lifeReadingReference: LifeReadingReference? = null,
+    onLifeReadingDismiss: (LifeReadingReference, Boolean) -> Unit = { _, _ -> },
+    dialogStateOwner: ViewModelStoreOwner? = null,
 ) {
     val sessions by viewModel.allSessions.collectAsStateWithLifecycle()
     val currentSession by viewModel.currentSession.collectAsStateWithLifecycle()
@@ -90,6 +99,7 @@ fun DialogRoute(
 
     val contentEpoch = com.elio.jianyu.ui.LocalJianyuContentEpoch.current
     val localModel = com.elio.jianyu.ui.lifecycle.sessionViewModel<DialogStateViewModel>(
+        viewModelStoreOwner = dialogStateOwner ?: checkNotNull(LocalViewModelStoreOwner.current),
         factory = remember(contentEpoch) { DialogStateViewModel.Factory(initialUiState, contentEpoch) })
     var localState by localModel.state
     var showArchivedSessions by remember { mutableStateOf(false) }
@@ -108,7 +118,8 @@ fun DialogRoute(
         DialogDraftMemory.save(contentEpoch, localState.composerState)
         onDetailChanged(localState.activeOverlay != DialogOverlayType.NONE || localState.expandedAnswerIds.isNotEmpty() ||
             localState.isMoreMenuOpen || renameTitle != null || contextConfirmation != null || showLifeKnowledge ||
-            showReferenceDialog || messageActionId != null || lifeConfirmation != null || lifeLookup != null)
+            showReferenceDialog || messageActionId != null || lifeConfirmation != null || lifeLookup != null ||
+            lifeReadingReference != null)
     }
     LaunchedEffect(lifeKnowledge, lifeLookup) {
         val request = lifeLookup ?: return@LaunchedEffect
@@ -633,11 +644,11 @@ fun DialogRoute(
         })
     }
 
-    if (lifeLookup != null) {
+    if (lifeLookup != null && lifeReadingReference == null) {
         AlertDialog(onDismissRequest = { lifeLookup = null }, title = { Text("正在查找 Life 资料") },
             confirmButton = { TextButton(onClick = { lifeLookup = null }) { Text("返回") } })
     }
-    if (lifeKnowledge != null && !showLifeKnowledge) lifeConfirmation?.let { preview ->
+    if (lifeKnowledge != null && !showLifeKnowledge && lifeReadingReference == null) lifeConfirmation?.let { preview ->
         val question = preview.question
         LifeSendConfirmation(question, uiState.activeRoles, lifeSendBusy, notice = preview.notice,
             onChange = { next ->
@@ -672,6 +683,49 @@ fun DialogRoute(
                     }
                 }
             })
+    }
+
+    if (lifeReadingReference != null) key(lifeReadingReference) {
+        val reference = lifeReadingReference
+        val loaded by produceState<LifeReadingPreview?>(null, lifeKnowledge) {
+            value = LifeReadingPreview(lifeKnowledge?.readReference(reference))
+        }
+        var readingError by remember { mutableStateOf<String?>(null) }
+        val readingExcerpt = loaded?.excerpt
+        AlertDialog(
+            onDismissRequest = { onLifeReadingDismiss(reference, true) },
+            title = { Text("用见域提问") },
+            text = {
+                Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val excerpt = readingExcerpt
+                    when {
+                        loaded == null -> Text("正在复核 Life 片段…")
+                        excerpt == null -> Text("笔记已变化或暂时无法读取，请返回 Life 重新选取。")
+                        else -> {
+                            Text(excerpt.citation.title, style = MaterialTheme.typography.titleSmall)
+                            Text(excerpt.text)
+                        }
+                    }
+                    readingError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                }
+            },
+            dismissButton = { TextButton(onClick = { onLifeReadingDismiss(reference, true) }) { Text("返回 Life") } },
+            confirmButton = {
+                TextButton(enabled = readingExcerpt != null && currentSession != null && !isGenerating, onClick = {
+                    val excerpt = readingExcerpt ?: return@TextButton
+                    val next = lifeSelection + excerpt
+                    when {
+                        lifeSelection.any { it.citation == excerpt.citation } -> onLifeReadingDismiss(reference, false)
+                        !next.withinLifeExcerptBudget() -> readingError = "当前对话的 Life 片段已达本轮上限。"
+                        else -> {
+                            lifeSelection = next
+                            onLifeReadingDismiss(reference, false)
+                        }
+                    }
+                }) { Text("选入本轮") }
+            },
+        )
     }
 
     if (showReferenceDialog) {
