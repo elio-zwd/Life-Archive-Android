@@ -51,4 +51,25 @@ Windows 10 x64、PowerShell 7、JDK 17 下分批完成：
 
 证据位于仓库外 `D:/Temp/life-desktop-role-20261123/`，主要日志为 `desktop-final-pass.log`（OK 1）、`native-render-final.log`（OK 1）、`stable-chat-build.log`、`final-checks.log` 和 `delivery-build.log`；最终设备截图在 `final-device-images/`。早期失败日志保留用于定位，不代表最终状态。
 
-交付版本为 `0.5.0-dev.2` / code 12，独立文件名为 `LifeArchive-0.5.0-dev.2-desktop-companion.apk`，位于上述证据目录。SHA-256：`2A078CB27DA19BAD9EC6FEDBC04FFA880725283F209F758D1779538654F3D81F`。最新交付包已保留数据安装到模拟器；真实手机实测与性能验收继续单列。
+交付版本为 `0.5.0-dev.2` / code 12，独立文件名为 `LifeArchive-0.5.0-dev.2-desktop-companion.apk`，位于上述证据目录。SHA-256：`2A078CB27DA19BAD9EC6FEDBC04FFA880725283F209F758D1779538654F3D81F`。当时的交付包已保留数据安装到模拟器；真实手机实测与性能验收继续单列。
+
+## 模型切换与自动穿透
+
+2026-11-29 核对 11 月 23 日后续提交，源码基线为 `4b96c3f`。上节的模拟器结果和 APK 对应桌面交互重设计时的版本。
+
+- 「伙伴设置」可切换 Hiyori、Haru、Mao、Mark、Natori、Ren、Rice、Wanko。选择记在 Room 的伙伴档案，显式 v2→v3 迁移为旧档案补默认 Hiyori。陪伴页、App 内小窗和系统悬浮订阅同一选择。SDK 资源校验扩展至 8 个内置模型。[SDK 配置与打包说明](../../core/live2d/README.md)
+- 「导入本地模型」通过系统目录选择器选取含 `.model3.json`、`.moc3` 和纹理的解压目录。导入会检查核心文件和纹理引用，成功后复制到 App 私有目录并切换。最多 20 个本地模型，每个上限 80 MiB。移除当前导入模型需确认，成功后切回 Hiyori。导入模型仍属于后续宠物备份范围。
+- 角色窗口按模型画布比例调宽度。空闲 5 秒后，系统悬浮进入不可触摸的全宽舞台；通过通知栏「唤醒互动」或短促摇动手机返回紧凑窗口。穿透和自动走动都可在「外观与互动」关闭。全宽舞台上，开关开启且检测到走动动作的模型按实现横向巡游；其余模型停在原位。
+- Android 12 起，系统会根据 `TYPE_APPLICATION_OVERLAY` 的窗口遮挡度决定是否向下方其他 App 传递触摸。`4b96c3f` 仅设置 `FLAG_NOT_TOUCHABLE`，窗口仍沿用默认遮挡度，因而可能挡住全宽窗口覆盖的触摸。[Android 窗口 API](https://developer.android.com/reference/android/view/WindowManager.LayoutParams#FLAG_NOT_TOUCHABLE)
+
+2026-11-29 电脑验收通过 169 项定向测试，无失败或跳过，覆盖模型选择持久化、本地导入与移除、模型窗口比例及桌面设置。`checkArchitecture`、相关 Debug Lint、Debug APK、JNI／EGL 冒烟测试 APK 编译及 26 个 APK 资源入口检查通过。验收脚本自身通过 21 项合成断言，含 8 个模型的打包成功样本和缺少内置模型的失败样本。小米 14 Ultra、JNI／EGL 运行与真实远端服务本轮待验。
+
+本轮 Debug APK 为 `0.5.0-dev.2` / code 12，SHA-256 为 `DEC92E4FC34CCB97EE4B8C8E01D40B1DFFF9892F245169CE5841891A3B79506C`。日志与 `summary.json` 在仓库外 `D:/Temp/life-archive-companion-current-20261129-2726be52/`。
+
+### Android 12 及以上的穿透修复
+
+进入穿透时，角色窗口同时设置 `FLAG_NOT_TOUCHABLE` 和系统提供的 `LayoutParams.alpha` 上限。短句气泡出现时，两窗均不可触摸并分配遮挡度，确保重叠处仍满足系统上限；气泡消失后恢复单窗上限。通知或摇动唤醒使角色恢复紧凑窗口、可触摸与 `alpha = 1`。Android 11 及以下的角色窗口保持原透明度。[InputManager API](https://developer.android.com/reference/android/hardware/input/InputManager#getMaximumObscuringOpacityForTouch()) · [设备清单](../testing/android-companion-manual-acceptance.md)
+
+2026-11-29 电脑验收通过 171 项定向测试，无失败或跳过。新增回归验证进入／退出穿透的窗口参数，以及不同系统上限下两窗重叠的遮挡度。架构、相关 Debug Lint、APK 构建和 26 个资源入口检查通过。ADB 无在线设备，小米 14 Ultra 的跨应用点击、通知唤醒和摇动唤醒均待验证。
+
+日志和 Debug APK 位于仓库外 `D:/Temp/life-archive-companion-passthrough-final-20261129-83f3d2ff/`。产物 `LifeArchive-0.5.0-dev.2-passthrough-debug.apk` 的 SHA-256 为 `0147A46F1A05CA0C0440AFF22A901FADD40329C62015CDF4413516FA303C078F`。

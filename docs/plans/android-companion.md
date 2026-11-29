@@ -1,6 +1,6 @@
 # Android 宠物陪伴实施计划
 
-确认日期：2026-11-23。状态：公共 AI、宠物会话／记忆、本地存储、三域入口已接入；用户已提供 Cubism SDK for Java 5 R5，原生 Hiyori 模型已接入页面、App 内小窗与系统悬浮窗口。电脑检查和目标手机验收分开，尚未整体完成。正式形象后选，Hiyori 仅作技术样板。实现见[核心交接](../engineering/android-companion-core-handoff-20261123.md)和[原生接入交接](../engineering/android-companion-native-handoff-20261123.md)。
+2026-11-23 确认。公共 AI、宠物会话／记忆、本地存储、三域入口已接入。使用 Cubism SDK for Java 5 R5，陪伴页、App 内小窗与系统悬浮支持选择内置模型或导入本地模型，默认 Hiyori。目标手机验收待完成。[核心交接](../engineering/android-companion-core-handoff-20261123.md) · [原生接入交接](../engineering/android-companion-native-handoff-20261123.md) · [模型切换与桌面交互](../engineering/android-companion-desktop-20261123.md#模型切换与自动穿透)
 
 ## 1. 目标与已确认决定
 
@@ -57,7 +57,7 @@
 ### 宠物与原生表现
 
 - 宠物按 `domain:pet`、`data:pet`、`feature:pet` 的实际职责接入；伙伴、会话、关系记忆属于宠物域，结构化权威数据与可重建索引分开管理。
-- 原生表现使用独立 `core:live2d`，以固定 Cubism SDK for Java 5 R5 和 Android TextureView／EGL 承载，不依赖具体宠物业务。SDK、Framework、Hiyori 和着色器均校验固定哈希；多窗口使用同一绘制线程／EGLContext，分别管理资源。电脑构建与目标手机行为分别验收，不先宣称性能提升。
+- 原生表现由独立的 `core:live2d` 使用 Cubism SDK for Java 5 R5 和 Android TextureView／EGL 承载。Core、Framework、8 个内置模型及着色器均校验固定哈希；多窗口使用同一绘制线程／EGLContext，分别管理资源。电脑构建和目标手机行为分别验收。
 - app 负责导航、生命周期和跨域公开能力装配；feature 不依赖 data 实现或其他 feature，domain 不引用 Android。新模块仅在有真实调用方时建立，同时纳入 `checkArchitecture`。
 - 每个活动库只装配一个存储运行实例。宠物先建立存储与任务协调，备份阶段再接入恢复协调；不为满足原有“先备份再公开 Repository”顺序而阻塞核心开发。状态库禁止破坏性重建，业务不直接操作其他域私有文件或 DAO。
 - 页面、AI 任务、桌面服务和 GL 渲染实例分别管理生命周期；隐藏、锁屏、模型切换及 Surface 重建时正确暂停或释放资源。同进程模块边界不提供原生崩溃隔离。
@@ -76,7 +76,7 @@
 
 ## 5. 验证与交付
 
-分析时基线为十六个模块；当前新增公共 AI 两模块、宠物三模块及 `core:live2d`，共二十二个实际模块。Java Core、Framework 和 Hiyori 来自用户提供的官方 SDK 本机目录，不修改 SDK 或其他仓库，也不迁移旧宠物数据。上文描述最终目标，实际接入、验证与剩余门槛见[原生交接](../engineering/android-companion-native-handoff-20261123.md)。
+当前共二十二个实际模块。Java Core、Framework 和 8 个内置模型来自用户提供的官方 SDK 本机目录。原生承载、模型切换与剩余设备门槛见交接。[原生交接](../engineering/android-companion-native-handoff-20261123.md) · [桌面交接](../engineering/android-companion-desktop-20261123.md)
 
 实施阶段按以下范围分别验收：
 
@@ -87,4 +87,4 @@
 
 Windows 检查沿用 Win10 x64、`pwsh.exe`、JDK 17 和仓库 `gradlew.bat`。文档变更核对本地链接、UTF-8 和事实并执行 `git diff --check`；实现记录分别报告电脑通过、失败、设备未验证及视觉结果。
 
-当前默认人格为温和、自然、有主见，名字和人格均可修改；三域入口已采用单个可拖动按钮展开菜单。用户确认 Hiyori 仅用于技术样板，正式角色之后选择；SDK 已从用户提供的本机目录接入。原生模型和窗口仍需目标手机验收。语音交互深度、主动程度、成长规则、自律规则及跨域资料联动留对应阶段细化，不把候选细节写成已冻结范围。
+当前默认人格为温和、自然、有主见，名字和人格均可修改；三域入口用单个可拖动按钮展开菜单。Hiyori 保留为默认样板角色，正式形象由用户决定。语音交互深度、主动程度、成长规则、自律规则及跨域资料联动留对应阶段细化。

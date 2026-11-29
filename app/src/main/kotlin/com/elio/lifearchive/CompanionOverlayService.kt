@@ -9,6 +9,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.hardware.input.InputManager
 import android.os.*
 import android.provider.Settings
 import android.view.*
@@ -70,6 +71,13 @@ class CompanionOverlayService : Service() {
     private var orientation = Configuration.ORIENTATION_UNDEFINED
     private var roleBounds = Rect()
     private val params = windowParams(false)
+    private val maximumTouchOpacity by lazy {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            getSystemService(InputManager::class.java).maximumObscuringOpacityForTouch
+        } else {
+            1f
+        }
+    }
 
     private val shakeListener = object : SensorEventListener {
         override fun onSensorChanged(event: SensorEvent) {
@@ -253,7 +261,6 @@ class CompanionOverlayService : Service() {
         hideAuxiliary()
         gesture?.cancel()
         passthrough = true
-        params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         val settings = lastSettings ?: OverlaySettings()
         placeRole(settings)
         syncStageAndWalk(settings)
@@ -266,9 +273,9 @@ class CompanionOverlayService : Service() {
             scheduleAutoPassthrough()
             return
         }
+        if (auxiliary != null) hideAuxiliary()
         passthrough = false
         unregisterShake()
-        params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
         val settings = lastSettings ?: OverlaySettings()
         placeRole(settings)
         syncStageAndWalk(settings)
@@ -449,6 +456,10 @@ class CompanionOverlayService : Service() {
             this.width = minOf(width, bounds.width()); height = WindowManager.LayoutParams.WRAP_CONTENT
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         }
+        if (passthrough) {
+            layout.applyCompanionOverlayTouchMode(true, maximumTouchOpacity, sharesOpacity = true)
+            updateRole()
+        }
         view.measure(View.MeasureSpec.makeMeasureSpec(layout.width, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec((bounds.height() * .65f).toInt(), View.MeasureSpec.AT_MOST))
         positionAuxiliary(view, layout)
@@ -458,7 +469,13 @@ class CompanionOverlayService : Service() {
         view.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             if (auxiliary === view && positionAuxiliary(view, layout)) runCatching { wm.updateViewLayout(view, layout) }
         }
-        try { wm.addView(view, layout) } catch (_: Exception) { auxiliary = null; chat = null; return }
+        try {
+            wm.addView(view, layout)
+        } catch (_: Exception) {
+            auxiliary = null; chat = null
+            if (passthrough) updateRole()
+            return
+        }
         if (timeout > 0) dismissJob = scope.launch {
             delay(timeout)
             if (auxiliary === view) {
@@ -489,7 +506,8 @@ class CompanionOverlayService : Service() {
     }
     private fun hideAuxiliary() {
         dismissJob?.cancel(); dismissJob = null
-        auxiliary?.let { view ->
+        val closing = auxiliary
+        closing?.let { view ->
             view.animate().cancel()
             if (view is CompanionOverlayChat) {
                 getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(view.input.windowToken, 0)
@@ -498,6 +516,7 @@ class CompanionOverlayService : Service() {
             runCatching { wm.removeViewImmediate(view) }
         }
         auxiliary = null; chat = null
+        if (closing != null && passthrough) updateRole()
         lastSettings?.let { syncStageAndWalk(it) }
         scheduleAutoPassthrough()
     }
@@ -533,7 +552,11 @@ class CompanionOverlayService : Service() {
         catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { bubble("设置未保存，请重试。") }
     }
-    private fun updateRole() { panel?.takeIf { it.isAttachedToWindow }?.let { view -> runCatching { wm.updateViewLayout(view, params) }.onFailure { stopSelf() } } }
+    private fun updateRole() {
+        val view = panel?.takeIf { it.isAttachedToWindow } ?: return
+        params.applyCompanionOverlayTouchMode(passthrough, maximumTouchOpacity, sharesOpacity = auxiliary != null)
+        runCatching { wm.updateViewLayout(view, params) }.onFailure { stopSelf() }
+    }
     private fun applyPalette() {
         pref?.let {
             val dark = when (it.theme) { ThemeMode.DARK -> true; ThemeMode.LIGHT -> false; ThemeMode.SYSTEM -> resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES }
@@ -581,5 +604,25 @@ class CompanionOverlayService : Service() {
         @Volatile internal var running = false
         internal fun stopIntent(context: Context): Intent = Intent(context, CompanionOverlayService::class.java).setAction(STOP)
         internal fun wakeIntent(context: Context): Intent = Intent(context, CompanionOverlayService::class.java).setAction(WAKE)
+    }
+}
+
+internal fun WindowManager.LayoutParams.applyCompanionOverlayTouchMode(
+    passthrough: Boolean,
+    maximumOpacity: Float,
+    sharesOpacity: Boolean,
+) {
+    val notTouchable = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+    if (passthrough) {
+        flags = flags or notTouchable
+        // 系统按 1 - (1 - alpha1) * (1 - alpha2) 合成窗口遮挡度。向上留出透明度舍入余量。
+        alpha = if (sharesOpacity && maximumOpacity < 1f) {
+            (1f - Math.nextUp(sqrt(1f - maximumOpacity))).coerceAtLeast(0f)
+        } else {
+            maximumOpacity
+        }
+    } else {
+        flags = flags and notTouchable.inv()
+        alpha = 1f
     }
 }

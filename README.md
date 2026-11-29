@@ -31,7 +31,7 @@
 4. 第四期优化：[电脑端阅读与 Git 修改差异](docs/plans/phase-4-pc-reading.md)已接入源码浏览器版，资料基线状态见[四期 PC 交接](docs/engineering/phase-4-pc-reading-handoff.md)。[笔记分类与整理制度](docs/plans/phase-4-note-organization.md)支持主题／类型归档、三级标签、批量预览和真实内容时间，真机结果单独记录。
 5. [第五期：知识库、资料联动与整 App 备份](docs/plans/phase-5-knowledge-base.md)：开发已启动。见域对话「添加功能 → 选择资料 → Life 笔记」已接入本地搜索、预览及原文跳转。模型调用、保存回复及两域联合备份按计划后续接入。
 
-新增[Android 宠物陪伴实施计划](docs/plans/android-companion.md)：当前二十二个模块。三域菜单、公共 AI 唯一配置与 Key 管理、宠物会话／记忆和本地存储已接入；Cubism SDK for Java 5 R5 的 Hiyori 原生样板接入页面、App 内小窗与系统悬浮窗口，正式形象后选。按 [SDK 配置说明](core/live2d/README.md)设置本机目录，实际结果见[原生交接](docs/engineering/android-companion-native-handoff-20261123.md)，目标手机仍须验收。语音等扩展随后逐步加入，新增备份最后实施，现有备份继续保留。第五期联合备份与最后阶段衔接，不作为核心交付前置门槛。
+新增[Android 宠物陪伴实施计划](docs/plans/android-companion.md)：三域菜单、公共 AI 唯一配置与 Key 管理、宠物会话／记忆和本地存储已接入。陪伴页、App 内小窗和系统悬浮使用同一个已选角色，支持切换 8 个内置 Live2D 模型和导入本地模型。电脑构建需配置 Cubism SDK for Java 5 R5，目标手机验收另行记录。语音等扩展随后逐步加入，新增备份最后实施，第五期联合备份与最后阶段衔接。[SDK 配置说明](core/live2d/README.md) · [近期功能与验证](docs/engineering/android-companion-desktop-20261123.md#模型切换与自动穿透)
 
 目标范围、实现与验收分别记录。第一期不接入 AI、不抽取两款 App 的共享模块；旧数据库不迁移。Android App 内版本对比、关系图和手写暂不计划实现。
 
@@ -56,7 +56,7 @@
 
 ## 当前使用方式
 
-桌面陪伴可从伙伴设置开启，平时只显示角色；滑动抚摸、按住约一秒后滑动可搬动，原地长按松手打开菜单，按需聊天、调大小或关闭。在“外观与互动”中选择本地／本地＋AI 问候和安静时段；主动发言只在开启或久别解锁时考虑出现。台词库可由电脑端 Codex 按[维护 Prompt](docs/prompts/companion-lines.md)完善；交互及验证边界见[桌面交接](docs/engineering/android-companion-desktop-20261123.md)。
+在伙伴设置中选择角色或点击「导入本地模型」，选取已解压、含 `.model3.json`、`.moc3` 和纹理的文件夹。桌面陪伴开启后，可滑动抚摸，按住约一秒后滑动可搬动，原地长按松手打开菜单。「外观与互动」可调整大小、自动穿透、走动、问候模式和安静时段。进入穿透后，通知栏「唤醒互动」或轻摇手机可恢复触摸。台词库可由电脑端 Codex 增补。[词库维护 Prompt](docs/prompts/companion-lines.md) · [桌面交接](docs/engineering/android-companion-desktop-20261123.md)
 
 粘贴预览页及笔记阅读／编辑的更多菜单新增“更新链接”：复制小红书、抖音等平台分享文字，提取真实网址，确认后更新 YAML source；预览保存后生效，已有笔记提交成功后反馈，正文和其他属性保留。见[链接更新交接](docs/engineering/phase-1-update-video-link-20261101.md)。
 

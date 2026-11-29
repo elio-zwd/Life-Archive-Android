@@ -10,7 +10,7 @@ Windows 10 x64、PowerShell 7、已有 JDK 17 下运行 `pwsh.exe -NoProfile -Fi
 
 ## 桌面陪伴（设备，须明确授权）
 
-桌面陪伴的新增验证见[桌面交接](../engineering/android-companion-desktop-20261123.md)。`DesktopOverlayDeviceTest` 默认跳过，必须在已授权、已核对包名和设备的环境中显式传入 `-e desktop-overlay true` 才会启动悬浮服务并操作窗口；不清库、不发送聊天，会恢复角色位置和草稿。先编译 `:app:assembleDebugAndroidTest`，再保留数据安装主 APK 与测试 APK。
+`DesktopOverlayDeviceTest` 默认跳过，须在已授权、已核对包名和设备的环境中显式传入 `-e desktop-overlay true` 才会启动悬浮服务并操作窗口。先编译 `:app:assembleDebugAndroidTest`，再保留数据安装主 APK 与测试 APK。手势和键盘脚本依赖持续可触摸的角色窗口，运行前在「外观与互动」关闭自动穿透，结束后恢复原设置。自动穿透和模型切换另按真机清单检查。[桌面交接](../engineering/android-companion-desktop-20261123.md) · [设备清单](android-companion-manual-acceptance.md)
 
 测试 APK 另含受 `BIND_INPUT_METHOD` 保护的 `DesktopTestIme`，不进入主 APK。硬件键盘模拟器的预装输入法若只产生零高度窗口，可临时启用此 220dp 测试键盘，传入 `-e test-ime true` 检查真实 IME 窗口、输入／退格及按钮避让；用 `try/finally` 恢复原输入法并禁用测试键盘。它验证系统窗口协作，不能替代小米手机实际中文输入法验收。测试不会自动改输入法，设备准备与恢复由明确授权的调用者执行。
 

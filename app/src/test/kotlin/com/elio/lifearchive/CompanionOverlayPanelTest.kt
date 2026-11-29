@@ -2,6 +2,7 @@ package com.elio.lifearchive
 
 import android.graphics.Rect
 import android.view.View
+import android.view.WindowManager.LayoutParams
 import androidx.test.core.app.ApplicationProvider
 import com.elio.lifearchive.core.designsystem.DocumentPalette
 import com.elio.lifearchive.core.designsystem.colors
@@ -88,5 +89,37 @@ class CompanionOverlayPanelTest {
         assertEquals(bounds.left, full.x)
         assertEquals(bounds.width(), full.width)
         assertEquals(500, full.height)
+    }
+
+    @Test fun enteringAndLeavingPassthroughUpdatesWindowOpacityAndTouchFlagTogether() {
+        val originalFlags = LayoutParams.FLAG_NOT_FOCUSABLE or LayoutParams.FLAG_NOT_TOUCH_MODAL
+        val role = LayoutParams().apply { flags = originalFlags }
+
+        role.applyCompanionOverlayTouchMode(true, maximumOpacity = 0.72f, sharesOpacity = false)
+        assertEquals(originalFlags or LayoutParams.FLAG_NOT_TOUCHABLE, role.flags)
+        assertEquals(0.72f, role.alpha, 0f)
+
+        role.applyCompanionOverlayTouchMode(false, maximumOpacity = 0.72f, sharesOpacity = false)
+        assertEquals(originalFlags, role.flags)
+        assertEquals(1f, role.alpha, 0f)
+    }
+
+    @Test fun overlappingPassthroughRoleAndBubbleStayWithinSystemOpacityLimit() {
+        val role = LayoutParams()
+        val bubble = LayoutParams()
+        for (limit in listOf(0.05f, 0.8f)) {
+            role.applyCompanionOverlayTouchMode(true, limit, sharesOpacity = true)
+            bubble.applyCompanionOverlayTouchMode(true, limit, sharesOpacity = true)
+            val combinedOpacity = 1f - (1f - role.alpha) * (1f - bubble.alpha)
+            assertTrue(combinedOpacity <= limit)
+            assertTrue(role.alpha > 0f && bubble.alpha > 0f)
+            assertEquals(LayoutParams.FLAG_NOT_TOUCHABLE, bubble.flags and LayoutParams.FLAG_NOT_TOUCHABLE)
+
+            role.applyCompanionOverlayTouchMode(true, limit, sharesOpacity = false)
+            assertEquals(limit, role.alpha, 0f)
+        }
+
+        role.applyCompanionOverlayTouchMode(true, maximumOpacity = 1f, sharesOpacity = true)
+        assertEquals(1f, role.alpha, 0f)
     }
 }
