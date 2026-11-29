@@ -52,6 +52,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.elio.jianyu.R
+import com.elio.jianyu.ui.LocalLifeKnowledge
 import com.elio.jianyu.ui.components.UserAvatar
 import com.elio.jianyu.ui.screens.dialog.DialogEvent
 import com.elio.jianyu.ui.screens.dialog.DialogAnswerStatus
@@ -59,6 +60,7 @@ import com.elio.jianyu.ui.screens.dialog.DialogIcons
 import com.elio.jianyu.ui.screens.dialog.DialogMessageItem
 import com.elio.jianyu.ui.screens.dialog.DialogTimelineItem
 import com.elio.jianyu.ui.screens.dialog.DialogTokens
+import com.elio.jianyu.ui.screens.dialog.canSaveLifeNote
 
 /**
  * 见域「对话」页面消息流组件
@@ -308,7 +310,10 @@ fun SkillMessageCard(
                                 modifier = Modifier.weight(1f),
                             )
 
-                            if (message.id.toLongOrNull()?.let { it < 0 } != true) {
+                            val ordinaryReply = message.id.toLongOrNull()?.let { it < 0 } != true
+                            if (ordinaryReply) {
+                            }
+                            if (ordinaryReply || (LocalLifeKnowledge.current != null && message.canSaveLifeNote)) {
                                 VerticalDivider(
                                     color = MaterialTheme.colorScheme.outlineVariant,
                                     modifier = Modifier.height(18.dp),
@@ -327,7 +332,7 @@ fun SkillMessageCard(
                                     icon = DialogIcons.MoreHoriz,
                                     text = "更多",
                                     onClick = { onEvent(DialogEvent.ClickMessageMore(message.id)) },
-                                    modifier = Modifier.weight(1f),
+                                    modifier = Modifier.weight(1f).testTag("answer_more_${message.id}"),
                                 )
                             }
                         }

@@ -457,14 +457,36 @@ class NotesStorage private constructor(
 
         override suspend fun create(path: String, document: RawDocument): NoteResult<NoteSnapshot> = access { createDocument(path, document) }
         override suspend fun createManaged(path: String, document: RawDocument, authored: Boolean): NoteResult<NoteSnapshot> = access {
-            val id = UUID.randomUUID().toString()
+            createManagedDocument(path, document, authored, UUID.randomUUID().toString())
+        }
+
+        override suspend fun createManagedOnce(id: NoteId, path: String, document: RawDocument, expectedEpoch: Long): NoteResult<NoteId> = access<NoteId> {
+            if (expectedEpoch != knowledgeEpoch) return@access NoteResult.StorageFailure("Life 笔记库已恢复，请重新打开保存预览")
+            require(NoteIdentity.valid(id.value)) { "无效的笔记身份" }
+            require(NoteIdentity.read(document.text) == null) { "新笔记的同步身份由保存操作分配" }
+            // 同一 ID 随正文提交日志恢复，重试命中已经提交的笔记，即使文件后来改过名。
+            state.notes().find(id.value)?.let { return@access if (it.deleted == null) NoteResult.Success(id) else NoteResult.NotFound }
+            val topic = NoteOrganization.placement(path).topic
+            if (topic != null && state.notes().topics().none { it.name == topic }) {
+                return@access NoteResult.InvalidPath("所选主题已变化，请重新打开保存预览")
+            }
+            when (val result = createManagedDocument(path, document, authored = true, id.value)) {
+                is NoteResult.Committed -> NoteResult.Committed(id, result.indexPending)
+                // 创建只返回提交或路径问题，存储异常由共享门锁统一处理。
+                is NoteResult.InvalidPath -> result
+                NoteResult.PathConflict -> NoteResult.PathConflict
+                else -> error("新笔记创建返回了意外状态")
+            }
+        }
+
+        private suspend fun createManagedDocument(path: String, document: RawDocument, authored: Boolean, id: String): NoteResult<NoteSnapshot> {
             val identity = NoteIdentity.ensure(document.text, id)
             val existingId = NoteIdentity.read(identity)!!
             // 新 UUID 不需要反复读全库；只有外来正文自带 ID 时才核对是否复用。
             if (NoteIdentity.read(document.text) != null) require(state.notes().all().none { record -> runCatching { NoteIdentity.read(RawDocument.fromUtf8(documentFile(record).readBytes()).text) == existingId }.getOrDefault(false) }) { "同步 ID 已存在；新副本请使用新 ID" }
             val now = java.time.OffsetDateTime.now().toString()
             val managed = if (authored) NoteTimes.withTimes(identity, ContentTimes(now, now)) else identity
-            createDocument(path, RawDocument(managed), id)
+            return createDocument(path, RawDocument(managed), id)
         }
         private suspend fun createDocument(path: String, document: RawDocument, id: String = UUID.randomUUID().toString()): NoteResult<NoteSnapshot> {
             if (!LibraryPath.isValid(path) || !path.endsWith(".md", true)) return NoteResult.InvalidPath("需要跨平台合法的 .md 相对路径")
@@ -1228,6 +1250,9 @@ class NotesStorage private constructor(
         }
 
         override val progress: Flow<LibraryProgress?> = activityProgress
+        override suspend fun availableTopics(): NoteResult<List<String>> = access {
+            NoteResult.Success(state.notes().topics().map { it.name })
+        }
         override suspend fun searchKnowledge(query: KnowledgeQuery): NoteResult<KnowledgeListing> = access {
             val question = if (query.mode == KnowledgeSearchMode.QUESTION) KnowledgeQuestion(query.text) else null
             if (question?.isEmpty() == true) {

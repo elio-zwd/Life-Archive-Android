@@ -4,9 +4,12 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
+import com.elio.jianyu.data.ChatDao
+import com.elio.jianyu.domain.Message
 import com.elio.jianyu.ui.AppTestTags
 import com.elio.jianyu.ui.navigation.AppDestination
 import com.elio.lifearchive.core.designsystem.colors
+import com.elio.lifearchive.core.document.DocumentAnalyzer
 import com.elio.lifearchive.core.document.RawDocument
 import com.elio.lifearchive.core.document.documentDigest
 import com.elio.lifearchive.core.markdown.MarkdownSelection
@@ -16,6 +19,9 @@ import com.elio.jianyu.domain.LifeKnowledgeResult
 import com.elio.jianyu.domain.OpenLifeNote
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.first
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -279,6 +285,66 @@ class BusinessHostUiTest {
             assertTrue(adapter.prepareReading(id, documentDigest(raw + "未保存"), selection) == null)
             check(notes.save(id, note.summary.version, RawDocument(raw + "\n\n另一段")) is NoteResult.Committed)
             assertTrue(adapter.readReference(reference) == null)
+        }
+    }
+
+    @Test fun lifeReplySaveUsesTheEditablePreviewAndReusesTheFirstNote() {
+        compose.waitUntil(30_000) { compose.onAllNodesWithTag("new-note").fetchSemanticsNodes().isNotEmpty() }
+        val host = ViewModelProvider(compose.activity)[BusinessHostViewModel::class.java]
+        focusWindow()
+        switchTo("JIANYU")
+        compose.waitUntil(30_000) { compose.onAllNodesWithTag("chat_input").fetchSemanticsNodes().isNotEmpty() }
+        val conversation = (host.jianyu.value as JianyuHostState.Ready).session.conversation
+        compose.runOnIdle { conversation.ensureConversationReady() }
+        compose.waitUntil(30_000) {
+            compose.onAllNodesWithTag("chat_input").fetchSemanticsNodes().isNotEmpty() && conversation.currentSessionId.value != null
+        }
+        val notes = compose.activity.notes
+        val context = compose.activity.applicationContext
+        val replyId = runBlocking(Dispatchers.IO) {
+            // 测试向已经初始化的见域库注入完成回复，生产宿主仍只使用公开会话接口。
+            val database = Class.forName("com.elio.jianyu.data.RoundtableDatabase")
+            val provider = database.getField("Companion").get(null)
+            val active = provider.javaClass.getMethod("getDatabase", android.content.Context::class.java, CoroutineScope::class.java)
+                .invoke(provider, context, this)
+            val dao = database.getMethod("chatDao").invoke(active) as ChatDao
+            val session = requireNotNull(conversation.currentSessionId.value)
+            val question = dao.insertMessage(Message(chatId = session, senderId = "user", senderName = "你", avatar = "", text = "合成问题"))
+            dao.insertMessage(Message(chatId = session, senderId = "life-note-fixture-role",
+                senderName = "验收角色", avatar = "", text = "这是可保存的合成回复。", questionMessageId = question))
+        }
+        val moreTag = "answer_more_$replyId"
+        compose.waitUntil(20_000) { compose.onAllNodesWithTag(moreTag).fetchSemanticsNodes().isNotEmpty() }
+        fun openSave() {
+            compose.onNodeWithTag("dialog_message_list").performScrollToNode(hasTestTag(moreTag))
+            compose.onNodeWithTag(moreTag).performClick()
+            compose.onNodeWithText("保存为 Life 笔记").performClick()
+            compose.waitUntil(15_000) { compose.onAllNodesWithText("待整理").fetchSemanticsNodes().isNotEmpty() }
+        }
+        openSave()
+        compose.onNodeWithText("取消").performClick()
+        assertTrue(runBlocking { notes.observeNotes().first().isEmpty() })
+
+        openSave()
+        compose.onNodeWithTag("life_note_title").performScrollTo().performTextReplacement("自己填写的标题")
+        compose.onNodeWithTag("life_note_filename").performScrollTo().performTextReplacement("不同的文件名")
+        compose.onNodeWithText("待整理").performScrollTo().performClick()
+        compose.onNodeWithText("学习研究").performClick()
+        compose.onNodeWithTag("life_note_body").performScrollTo().performTextReplacement("编辑后的回复正文")
+        fun save() {
+            compose.onNodeWithText("确认保存").performClick()
+            compose.waitUntil(15_000) { compose.onAllNodesWithText("已保存到 Life").fetchSemanticsNodes().isNotEmpty() }
+        }
+        save()
+        compose.onNodeWithText("完成").performClick()
+        openSave()
+        save()
+        runBlocking {
+            val saved = notes.observeNotes().first().single()
+            assertTrue(saved.path.value == "学习研究/个人笔记/不同的文件名.md")
+            val document = (notes.read(saved.id) as NoteResult.Success).value.document.text
+            assertTrue(DocumentAnalyzer.analyze(document).title == "自己填写的标题")
+            assertTrue(document.endsWith("编辑后的回复正文"))
         }
     }
 

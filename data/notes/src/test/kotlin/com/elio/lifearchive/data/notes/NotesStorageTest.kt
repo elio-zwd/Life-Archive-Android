@@ -9,6 +9,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.util.UUID
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.first
@@ -29,6 +30,38 @@ class NotesStorageTest {
     private fun open(root: File) = NotesStorage.open(context, root, StorageGate())
     private fun created(result: NoteResult<NoteSnapshot>) = (result as NoteResult.Committed).value
     private class Crash : Error()
+
+    @Test fun managedCreateRecoversTheSameIdentityAfterACommitReceiptIsLost() = runBlocking {
+        val root = temp.newFolder()
+        val id = NoteId(UUID.randomUUID().toString())
+        val original = RawDocument("---\ntitle: 回复标题\n---\n\n原始回复")
+        val path = "学习研究/个人笔记/另存的文件.md"
+        open(root).use { storage ->
+            val repo = storage.repository
+            assertTrue(repo.initialize() is NoteResult.Success)
+            storage.fault = { if (it == "file") throw IOException("回执丢失") }
+            val result = repo.createManagedOnce(id, path, original, repo.knowledgeEpoch)
+            assertTrue(result is NoteResult.StorageFailure && result.recoveryRequired)
+        }
+        open(root).use { storage ->
+            val repo = storage.repository
+            val epoch = repo.knowledgeEpoch
+            val outcomes = List(2) { async {
+                repo.createManagedOnce(id, "生活事务/个人笔记/重试名称.md", RawDocument("不能覆盖已保存的回复"), epoch)
+            } }.awaitAll()
+            assertEquals(List(2) { NoteResult.Success(id) }, outcomes)
+            val note = (repo.read(id) as NoteResult.Success).value
+            assertEquals(path, note.summary.path.value)
+            assertTrue(note.document.text.endsWith("原始回复"))
+            assertEquals(id.value, com.elio.lifearchive.core.document.NoteIdentity.read(note.document.text))
+            assertNotNull(com.elio.lifearchive.core.document.NoteTimes.read(note.document.text).created)
+            val other = NoteId(UUID.randomUUID().toString())
+            assertEquals(NoteResult.PathConflict, repo.createManagedOnce(other, path, original, epoch))
+            assertTrue(repo.createManagedOnce(other, "不存在的主题/个人笔记/新名.md", original, epoch) is NoteResult.InvalidPath)
+            assertTrue(repo.createManagedOnce(other, path, original, epoch + 1) is NoteResult.StorageFailure)
+            assertEquals(listOf(id), repo.observeNotes().first().map { it.id })
+        }
+    }
 
     @Test fun shortQuestionsMatchOnlyFullTitlesOrTagLevels() = runBlocking {
         open(temp.newFolder()).use { storage ->

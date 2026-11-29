@@ -49,6 +49,7 @@ import com.elio.jianyu.domain.LifeQuestion
 import com.elio.jianyu.domain.LifeReadingReference
 import com.elio.jianyu.domain.LifeSuggestions
 import com.elio.jianyu.domain.OpenLifeNote
+import com.elio.jianyu.domain.SaveLifeNote
 import com.elio.jianyu.domain.withinLifeExcerptBudget
 import com.elio.jianyu.profile.UserAvatarSnapshot
 import com.elio.jianyu.execution.SearchMode
@@ -102,6 +103,13 @@ fun DialogRoute(
         viewModelStoreOwner = dialogStateOwner ?: checkNotNull(LocalViewModelStoreOwner.current),
         factory = remember(contentEpoch) { DialogStateViewModel.Factory(initialUiState, contentEpoch) })
     var localState by localModel.state
+    var lifeNoteDraft by localModel.lifeNoteDraft
+    var lifeNoteOptions by localModel.lifeNoteOptions
+    var saveNoteError by remember { mutableStateOf<String?>(null) }
+    var savedLifeNote by remember { mutableStateOf<String?>(null) }
+    var saveNoteBusy by remember { mutableStateOf(false) }
+    var saveOptionsBusy by remember { mutableStateOf(false) }
+    var saveOptionsRetry by remember { mutableStateOf(0) }
     var showArchivedSessions by remember { mutableStateOf(false) }
     var renameTitle by remember { mutableStateOf<String?>(null) }
     var contextConfirmation by remember { mutableStateOf<DialogContextState?>(null) }
@@ -119,7 +127,14 @@ fun DialogRoute(
         onDetailChanged(localState.activeOverlay != DialogOverlayType.NONE || localState.expandedAnswerIds.isNotEmpty() ||
             localState.isMoreMenuOpen || renameTitle != null || contextConfirmation != null || showLifeKnowledge ||
             showReferenceDialog || messageActionId != null || lifeConfirmation != null || lifeLookup != null ||
-            lifeReadingReference != null)
+            lifeReadingReference != null || lifeNoteDraft != null || savedLifeNote != null)
+    }
+    LaunchedEffect(lifeKnowledge, lifeNoteDraft?.noteId, saveOptionsRetry) {
+        val knowledge = lifeKnowledge ?: return@LaunchedEffect
+        if (lifeNoteDraft == null || lifeNoteOptions != null) return@LaunchedEffect
+        saveOptionsBusy = true
+        try { lifeNoteOptions = knowledge.noteOptions() }
+        finally { saveOptionsBusy = false }
     }
     LaunchedEffect(lifeKnowledge, lifeLookup) {
         val request = lifeLookup ?: return@LaunchedEffect
@@ -728,6 +743,35 @@ fun DialogRoute(
         )
     }
 
+    if (lifeKnowledge != null) lifeNoteDraft?.let { draft ->
+        LifeNoteSaveDialog(draft, lifeNoteOptions, saveOptionsBusy, saveNoteBusy, saveNoteError,
+            onEdit = { lifeNoteDraft = it; saveNoteError = null }, onReload = { saveOptionsRetry++ },
+            onDismiss = { lifeNoteDraft = null; lifeNoteOptions = null; saveNoteError = null },
+            onSave = save@{
+                if (saveNoteBusy) return@save
+                val options = lifeNoteOptions ?: return@save
+                saveNoteBusy = true
+                scope.launch {
+                    try {
+                        when (val result = lifeKnowledge.saveNote(draft, options.libraryEpoch)) {
+                            is SaveLifeNote.Saved -> {
+                                lifeNoteDraft = null
+                                lifeNoteOptions = null
+                                savedLifeNote = result.noteId
+                            }
+                            is SaveLifeNote.Failed -> saveNoteError = result.message
+                        }
+                    } finally { saveNoteBusy = false }
+                }
+            },
+        )
+    }
+    if (lifeKnowledge != null) savedLifeNote?.let { noteId ->
+        AlertDialog(onDismissRequest = { savedLifeNote = null }, title = { Text("已保存到 Life") },
+            dismissButton = { TextButton(onClick = { savedLifeNote = null }) { Text("完成") } },
+            confirmButton = { TextButton(onClick = { savedLifeNote = null; lifeKnowledge.openSavedNote(noteId) }) { Text("查看笔记") } })
+    }
+
     if (showReferenceDialog) {
         val selected = viewModel.currentActiveConversationContextSelections()
         AlertDialog(
@@ -745,6 +789,7 @@ fun DialogRoute(
 
     messageActionId?.let { messageId ->
         val item = uiState.messages.firstOrNull { it.id == messageId }
+        val reply = (item as? DialogMessageItem.SkillMessage)?.takeIf { it.canSaveLifeNote && lifeKnowledge != null }
         val content = when (item) {
             is DialogMessageItem.UserMessage -> item.text
             is DialogMessageItem.SkillMessage -> item.text
@@ -753,14 +798,21 @@ fun DialogRoute(
         AlertDialog(
             onDismissRequest = { messageActionId = null },
             title = { Text("消息操作") },
-            text = { Text("可以复制消息，或确认保存为正式成果。") },
+            text = reply?.let { answer -> {
+                TextButton(onClick = {
+                    lifeNoteDraft = answer.lifeNoteDraft(contentEpoch)
+                    lifeNoteOptions = null
+                    saveNoteError = null
+                    messageActionId = null
+                }) { Text("保存为 Life 笔记") }
+            } },
             confirmButton = {
                 TextButton(onClick = {
                     if (content != null) clipboard.setText(AnnotatedString(content))
                     messageActionId = null
                 }) { Text("复制") }
             },
-            dismissButton = {
+            dismissButton = if (messageId.toLongOrNull()?.let { it > 0 } == true) ({
                 TextButton(onClick = {
                     scope.launch {
                         val result = viewModel.saveMessageAsArtifact(messageId.toLongOrNull() ?: 0L)
@@ -768,7 +820,7 @@ fun DialogRoute(
                     }
                     messageActionId = null
                 }) { Text("保存为成果") }
-            },
+            }) else null,
         )
     }
 }

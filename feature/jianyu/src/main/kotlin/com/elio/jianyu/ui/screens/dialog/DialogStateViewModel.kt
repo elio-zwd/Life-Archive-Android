@@ -3,10 +3,14 @@ package com.elio.jianyu.ui.screens.dialog
 import androidx.compose.runtime.mutableStateOf
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import com.elio.jianyu.domain.LifeNoteDraft
+import com.elio.jianyu.domain.LifeNoteOptions
 
 /** 输入和临时交互随导航运行实例保留，避免把整份消息列表写进 Android SavedState Bundle。 */
 internal class DialogStateViewModel(initial: DialogUiState) : ViewModel() {
     val state = mutableStateOf(initial)
+    val lifeNoteDraft = mutableStateOf<LifeNoteDraft?>(null)
+    val lifeNoteOptions = mutableStateOf<LifeNoteOptions?>(null)
 
     class Factory(private val initial: DialogUiState, private val epoch: String) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")

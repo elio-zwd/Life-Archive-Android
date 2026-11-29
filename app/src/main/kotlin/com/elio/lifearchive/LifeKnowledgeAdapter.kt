@@ -7,11 +7,16 @@ import com.elio.jianyu.domain.LifeKnowledgeHit
 import com.elio.jianyu.domain.LifeKnowledgeQuery
 import com.elio.jianyu.domain.LifeKnowledgeResult
 import com.elio.jianyu.domain.LifeNoteKind
+import com.elio.jianyu.domain.LifeNoteDraft
+import com.elio.jianyu.domain.LifeNoteOptions
 import com.elio.jianyu.domain.LifeReadingReference
 import com.elio.jianyu.domain.LifeSuggestions
 import com.elio.jianyu.domain.OpenLifeNote
+import com.elio.jianyu.domain.SaveLifeNote
 import com.elio.jianyu.domain.withinLifeQuestionBudget
 import com.elio.lifearchive.core.document.DocumentAnalyzer
+import com.elio.lifearchive.core.document.LibraryPath
+import com.elio.lifearchive.core.document.RawDocument
 import com.elio.lifearchive.core.document.documentDigest
 import com.elio.lifearchive.core.markdown.MarkdownSelection
 import com.elio.lifearchive.domain.notes.KnowledgeHit
@@ -20,12 +25,14 @@ import com.elio.lifearchive.domain.notes.KnowledgeSearchMode
 import com.elio.lifearchive.domain.notes.LibraryRepository
 import com.elio.lifearchive.domain.notes.NoteId
 import com.elio.lifearchive.domain.notes.NoteKind
+import com.elio.lifearchive.domain.notes.NoteOrganization
 import com.elio.lifearchive.domain.notes.NoteResult
 import com.elio.lifearchive.domain.notes.NoteSnapshot
 import com.elio.lifearchive.domain.notes.NotesRepository
 import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonPrimitive
 
 internal class LifeKnowledgeAdapter(
     private val library: LibraryRepository,
@@ -44,6 +51,42 @@ internal class LifeKnowledgeAdapter(
             LifeKnowledgeResult.Found(hits.map { it.toLifeHit() }, total, topics, tags, pendingIndex)
         }
     }
+
+    override suspend fun noteOptions(): LifeNoteOptions? {
+        val epoch = notes.knowledgeEpoch
+        val topics = (library.availableTopics() as? NoteResult.Success)?.value ?: return null
+        return LifeNoteOptions(epoch, topics).takeIf { notes.knowledgeEpoch == epoch }
+    }
+
+    override suspend fun saveNote(draft: LifeNoteDraft, expectedEpoch: Long): SaveLifeNote {
+        val title = draft.title.trim()
+        if (title.isEmpty() || title.any { it.isISOControl() } || draft.body.isBlank()) {
+            return SaveLifeNote.Failed("请填写单行标题和正文")
+        }
+        val name = draft.fileName.trim()
+        val file = if (name.endsWith(".md", ignoreCase = true)) name.dropLast(3) + ".md" else "$name.md"
+        if ('/' in file || file == ".md" || !LibraryPath.isValid(file)) return SaveLifeNote.Failed("请输入合法的笔记文件名")
+        val kind = when (draft.kind) {
+            LifeNoteKind.PERSONAL -> NoteKind.PERSONAL
+            LifeNoteKind.VIDEO -> NoteKind.VIDEO
+        }
+        val folder = NoteOrganization.folder(draft.topic, kind)
+        val newline = if ("\r\n" in draft.body) "\r\n" else "\n"
+        val document = RawDocument(listOf("---", "title: ${JsonPrimitive(title)}", "---", "", draft.body).joinToString(newline))
+        return when (val result = notes.createManagedOnce(NoteId(draft.noteId), "$folder/$file", document, expectedEpoch)) {
+            is NoteResult.Success -> SaveLifeNote.Saved(result.value.value)
+            is NoteResult.Committed -> SaveLifeNote.Saved(result.value.value)
+            NoteResult.PathConflict -> SaveLifeNote.Failed("已有同名笔记，请修改文件名后重试")
+            NoteResult.NotFound -> SaveLifeNote.Failed("此前保存的笔记已移入回收站")
+            is NoteResult.InvalidPath -> SaveLifeNote.Failed(result.reason)
+            is NoteResult.StorageFailure -> SaveLifeNote.Failed(if (notes.knowledgeEpoch != expectedEpoch) {
+                "Life 笔记库已恢复，请重新打开保存预览"
+            } else "暂时无法保存 Life 笔记，可重试")
+            else -> SaveLifeNote.Failed("暂时无法保存 Life 笔记，可重试")
+        }
+    }
+
+    override fun openSavedNote(noteId: String) = openNote(NoteDestination(noteId))
 
     internal suspend fun prepareReading(noteId: NoteId, digest: String, selection: MarkdownSelection?): LifeReadingReference? =
         withContext(Dispatchers.Default) {

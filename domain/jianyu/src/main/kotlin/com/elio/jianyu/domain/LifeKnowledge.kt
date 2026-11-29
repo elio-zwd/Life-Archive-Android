@@ -54,6 +54,22 @@ data class LifeExcerpt(val citation: LifeCitation, val text: String, val library
 
 data class LifeReadingReference(val citation: LifeCitation, val libraryEpoch: Long, val plainText: Boolean = false)
 
+data class LifeNoteOptions(val libraryEpoch: Long, val topics: List<String>)
+
+data class LifeNoteDraft(
+    val noteId: String,
+    val title: String,
+    val fileName: String,
+    val body: String,
+    val topic: String? = null,
+    val kind: LifeNoteKind = LifeNoteKind.PERSONAL,
+)
+
+sealed interface SaveLifeNote {
+    data class Saved(val noteId: String) : SaveLifeNote
+    data class Failed(val message: String) : SaveLifeNote
+}
+
 data class LifeDialogueTurn(val question: Message, val answer: Message, val citations: List<LifeCitation>)
 
 data class LifeQuestion(
@@ -81,6 +97,9 @@ interface LifeKnowledge {
     suspend fun search(query: LifeKnowledgeQuery): LifeKnowledgeResult
     suspend fun suggest(question: String, selected: List<LifeExcerpt>): LifeSuggestions
     suspend fun readReference(reference: LifeReadingReference): LifeExcerpt?
+    suspend fun noteOptions(): LifeNoteOptions?
+    suspend fun saveNote(draft: LifeNoteDraft, expectedEpoch: Long): SaveLifeNote
+    fun openSavedNote(noteId: String)
     suspend fun open(hit: LifeKnowledgeHit): OpenLifeNote
     suspend fun excerpt(hit: LifeKnowledgeHit): LifeExcerpt?
     suspend fun validate(excerpts: List<LifeExcerpt>): Boolean
