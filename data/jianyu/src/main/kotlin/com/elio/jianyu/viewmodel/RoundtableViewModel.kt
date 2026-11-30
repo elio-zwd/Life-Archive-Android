@@ -26,6 +26,7 @@ import com.elio.jianyu.domain.LifeDialogueTurn
 import com.elio.jianyu.domain.LifeQuestion
 import com.elio.jianyu.domain.Message
 import com.elio.jianyu.domain.MessageAnswerStatus
+import com.elio.jianyu.domain.MAX_EXECUTION_CONTEXT_CHARACTERS
 import com.elio.jianyu.domain.Material
 import com.elio.jianyu.domain.MaterialFilter
 import com.elio.jianyu.domain.PersonalContextFilter
@@ -47,7 +48,9 @@ import com.elio.jianyu.network.AiModel
 import com.elio.jianyu.network.AiProvider
 import com.elio.jianyu.network.AiUseCase
 import com.elio.jianyu.network.DeepSeekTransport
-import com.elio.jianyu.network.defaultModel
+import com.elio.jianyu.network.GeminiInteractionsTransport
+import com.elio.jianyu.network.InteractionGenerationConfig
+import com.elio.jianyu.network.geminiInteractionThinkingLevel
 import com.elio.jianyu.network.Tool
 import com.elio.jianyu.network.CreateInteractionRequest
 import com.elio.jianyu.network.outputText
@@ -59,8 +62,11 @@ import com.elio.jianyu.roundtable.RequestBudgetTracker
 import com.elio.jianyu.roundtable.RoundtableOrchestrator
 import com.elio.jianyu.roundtable.TranscriptBuilder
 import com.elio.jianyu.execution.SearchMode
-import com.elio.jianyu.skill.knowledge.SkillKnowledgeContextFormatter
-import com.elio.jianyu.skill.knowledge.SkillKnowledgeRetrievalResult
+import com.elio.jianyu.preferences.AppPreferences
+import com.elio.jianyu.preferences.SkillRetrievalMode
+import com.elio.jianyu.skill.knowledge.ConversationSkillSources
+import com.elio.jianyu.skill.knowledge.PreparedSkillKnowledge
+import com.elio.jianyu.skill.knowledge.conversationSkillQuery
 import com.elio.jianyu.skill.knowledge.SkillKnowledgeSelection
 import com.elio.jianyu.skill.knowledge.SKILL_KNOWLEDGE_CONTEXT_BUDGET_CHARACTERS
 import com.elio.jianyu.roundtable.RoundtableDatabaseGateway
@@ -69,6 +75,10 @@ import com.elio.jianyu.roundtable.RoundtableBudgetManager
 import com.elio.jianyu.roundtable.DefaultDelayProvider
 import com.elio.jianyu.roundtable.OrchestrationResult
 import com.elio.jianyu.roundtable.ConversationTimeouts
+import com.elio.jianyu.roundtable.ConversationStageTimeoutException
+import com.elio.jianyu.roundtable.RoleAnswer
+import com.elio.jianyu.roundtable.RoleAnswerOptions
+import com.elio.jianyu.roundtable.RoleConversationHistory
 import com.elio.jianyu.network.recordConversationPhase
 import com.elio.lifearchive.data.ai.SharedAiRuntime
 import com.elio.lifearchive.domain.ai.AiRequestException
@@ -80,6 +90,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -131,18 +142,15 @@ internal fun conversationBaseContextCharacters(
     targetCharacters: List<Character>,
     responseMode: TranscriptBuilder.ResponseMode,
     skillPromptCharacters: Map<String, Int>,
-    skillKnowledgeReserveCharacters: Int = 0,
 ): Int {
-    require(skillKnowledgeReserveCharacters >= 0)
     return targetCharacters.maxOfOrNull { character ->
         TranscriptBuilder.build(
             messages = messages,
             currentCharacter = character,
             roundIndex = 0,
             responseMode = responseMode,
-        ).length +
-            skillPromptCharacters.getOrDefault(character.id, 0) +
-            skillKnowledgeReserveCharacters
+            includePriorUsers = false,
+        ).length + skillPromptCharacters.getOrDefault(character.id, 0)
     }?.coerceAtLeast(0) ?: 0
 }
 
@@ -184,17 +192,14 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
 
     private var activeRoundtableJob: Job? = null
     private var sessionNavigationVersion = 0L
-    private val skillKnowledgeRetriever = runCatching {
-        appRuntime.skillKnowledgeRetriever
-    }.getOrNull()
 
     private val database = appRuntime.database
     private val charRepo = com.elio.jianyu.data.CharacterRepository(database.characterDao())
     private val chatRepo = com.elio.jianyu.data.ChatRepository(database.chatDao(), application)
     private val lifeTurnDao = database.lifeKnowledgeTurnDao()
     private val lifeTurnRunner = LifeKnowledgeTurnRunner(lifeTurnDao, SharedAiRuntime.get(application))
-    private val geminiConversationResponder = GeminiConversationResponder(application.applicationContext, database.chatDao())
-    private val activeQuestionRunIds = ConcurrentHashMap<Long, Long>()
+    private val _skillSourcesByMessage = MutableStateFlow<Map<Long, ConversationSkillSources>>(emptyMap())
+    override val skillSourcesByMessage = _skillSourcesByMessage.asStateFlow()
     private val groupRepo = com.elio.jianyu.data.CharacterGroupRepository(database.characterGroupDao())
     private val formalRepository: JianyuRepository? = runCatching {
         appRuntime.repository
@@ -316,8 +321,7 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
         pendingConversationContexts.clear()
         activeConversationContexts.clear()
         activeConversationContextSnapshotIds.clear()
-        activeQuestionRunIds.clear()
-        geminiConversationResponder.clearAll()
+        _skillSourcesByMessage.value = emptyMap()
         explicitlyConfirmedConversationContextSessions.clear()
     }
 
@@ -349,8 +353,7 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
         pendingConversationContexts.clear()
         activeConversationContexts.clear()
         activeConversationContextSnapshotIds.clear()
-        activeQuestionRunIds.clear()
-        geminiConversationResponder.clearAll()
+        _skillSourcesByMessage.value = emptyMap()
         explicitlyConfirmedConversationContextSessions.clear()
         lastConversationContextConfirmationAt = 0L
 
@@ -445,63 +448,29 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
     }
 
     private val answerGateway = object : CharacterAnswerGateway {
-        override fun preferredKeyId(sessionId: Long, characterId: String): String? =
-            geminiConversationResponder.preferredKeyId(sessionId, characterId)
-
-        override suspend fun prepareQuestion(sessionId: Long, questionRunId: Long, responseMode: TranscriptBuilder.ResponseMode) {
-            activeQuestionRunIds[sessionId] = questionRunId
-        }
-
-        override suspend fun callGeminiApi(
+        override suspend fun answer(
             character: Character,
             prompt: String,
+            question: Message,
+            priorMessages: List<Message>,
+            pendingMessageId: Long,
             attemptPlan: List<ApiKeyLease>,
             tracker: RequestBudgetTracker,
             budget: RoundtableBudget,
-            sessionId: Long,
-            isRequired: Boolean,
-            reserveForRequired: Int
-        ): String {
-            _typingCharacterIds.update { it + character.id }
-            return try {
-                this@RoundtableViewModel.callGeminiApi(
-                    character,
-                    prompt,
-                    attemptPlan,
-                    tracker,
-                    budget,
-                    sessionId,
-                    isRequired,
-                    reserveForRequired
-                )
-            } finally {
-                _typingCharacterIds.update { it - character.id }
-            }
-        }
-
-        override suspend fun callGeminiApiStreaming(
-            character: Character,
-            prompt: String,
-            attemptPlan: List<ApiKeyLease>,
-            tracker: RequestBudgetTracker,
-            budget: RoundtableBudget,
-            sessionId: Long,
-            isRequired: Boolean,
-            reserveForRequired: Int,
             onAttemptStarted: suspend () -> Unit,
             onTextUpdate: suspend (String) -> Unit
-        ): String {
+        ): RoleAnswer {
             _typingCharacterIds.update { it + character.id }
             return try {
-                this@RoundtableViewModel.callGeminiApi(
+                runRoleAnswer(
                     character = character,
                     prompt = prompt,
+                    question = question,
+                    priorMessages = priorMessages,
+                    pendingMessageId = pendingMessageId,
                     attemptPlan = attemptPlan,
                     tracker = tracker,
                     budget = budget,
-                    sessionId = sessionId,
-                    isRequired = isRequired,
-                    reserveForRequired = reserveForRequired,
                     onAttemptStarted = {
                         _typingCharacterIds.update { it + character.id }
                         onAttemptStarted()
@@ -730,8 +699,6 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
             pendingConversationContexts.remove(sessionId)
             activeConversationContexts.remove(sessionId)
             activeConversationContextSnapshotIds.remove(sessionId)
-            activeQuestionRunIds.remove(sessionId)
-            geminiConversationResponder.clearSession(sessionId)
             explicitlyConfirmedConversationContextSessions.remove(sessionId)
             formalContexts.remove(sessionId)
             _archivedSessionIds.value = conversationPreferences.clearSession(sessionId)
@@ -1181,7 +1148,8 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
         val charactersById = charRepo.allCharacters.first().associateBy(Character::id)
         val targetCharacters = targetCharacterIds.mapNotNull(charactersById::get)
         val appContext = getApplication<Application>().applicationContext
-        val thinkingDirectiveLength = thinkingIntensityDirective().length
+        val thinking = currentCoroutineContext()[RoleAnswerOptions]?.thinking ?: _thinkingIntensity.value
+        val thinkingDirectiveLength = thinkingIntensityDirective(thinking).length
         val skillPromptCharacters = targetCharacters.associate { character ->
             character.id to (
                 com.elio.jianyu.skill.SkillLoader
@@ -1221,12 +1189,6 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
                         targetCharacters = targetCharacters,
                         responseMode = responseMode,
                         skillPromptCharacters = skillPromptCharacters,
-                        skillKnowledgeReserveCharacters =
-                            if (skillKnowledgeRetriever != null) {
-                                SKILL_KNOWLEDGE_CONTEXT_BUDGET_CHARACTERS
-                            } else {
-                                0
-                            },
                     ),
                     items = items,
                     confirmed = true,
@@ -1416,8 +1378,7 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
             )
         }
 
-    private fun appendSelectedConversationContext(sessionId: Long, prompt: String): String {
-        val selected = activeConversationContexts[sessionId].orEmpty()
+    private fun appendSelectedConversationContext(prompt: String, selected: List<ConversationContextSelection>): String {
         if (selected.isEmpty()) return prompt
         return buildString {
             append(prompt)
@@ -1586,7 +1547,13 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
             return
         }
 
-        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+        val snapshot = RoleAnswerOptions(
+            model = AiManager.configuration(getApplication()).configuration.value.modelFor(AiUseCase.ROUNDTABLE_ANSWER),
+            thinking = _thinkingIntensity.value,
+            search = _searchMode.value,
+            retrieval = AppPreferences.state.value.skillRetrievalMode,
+        )
+        val job = viewModelScope.launch(snapshot, start = CoroutineStart.LAZY) {
             startupPendingCleanupJob.join()
             block()
         }
@@ -1625,7 +1592,8 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
 
     private suspend fun runRetryRoundtableSequence(sessionId: Long, questionRunId: Long, targetCharacterIds: List<String>) {
         val context = getApplication<Application>().applicationContext
-        if (!AiManager.keysForUseCase(context, AiUseCase.ROUNDTABLE_ANSWER).hasAvailableKeys()) {
+        val provider = requireNotNull(currentCoroutineContext()[RoleAnswerOptions]).model.provider
+        if (!AiManager.keys(context, provider).hasAvailableKeys()) {
             _errorMessage.value = "当前没有可用的 API 密钥，请稍后再试或在“我的配置”中填写密钥。"
             return
         }
@@ -1729,7 +1697,7 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
             val answeredInRun = if (qIndex != -1) {
                 latestMsgs.subList(qIndex + 1, latestMsgs.size)
                     .takeWhile { it.senderId != "user" }
-                    .filter { !it.isPending && it.answerStatus == MessageAnswerStatus.COMPLETED }
+                    .filter { !it.isPending && it.answerStatus in setOf(MessageAnswerStatus.COMPLETED, MessageAnswerStatus.TRUNCATED) }
                     .map { it.senderId }
                     .toSet()
             } else emptySet()
@@ -1767,7 +1735,8 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
         responseMode: TranscriptBuilder.ResponseMode,
     ) {
         val context = getApplication<Application>().applicationContext
-        if (!AiManager.keysForUseCase(context, AiUseCase.ROUNDTABLE_ANSWER).hasAvailableKeys()) {
+        val provider = requireNotNull(currentCoroutineContext()[RoleAnswerOptions]).model.provider
+        if (!AiManager.keys(context, provider).hasAvailableKeys()) {
             _errorMessage.value = "当前没有可用的 API 密钥，请稍后再试或在“我的配置”中填写密钥。"
             return
         }
@@ -1846,49 +1815,47 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
         }
     }
 
-    private suspend fun callGeminiApi(
+    private suspend fun runRoleAnswer(
         character: Character,
         prompt: String,
+        question: Message,
+        priorMessages: List<Message>,
+        pendingMessageId: Long,
         attemptPlan: List<ApiKeyLease>,
         tracker: RequestBudgetTracker,
         budget: RoundtableBudget,
-        sessionId: Long,
-        isRequired: Boolean = true,
-        reserveForRequired: Int = 0,
-        onAttemptStarted: suspend () -> Unit = {},
-        onTextUpdate: suspend (String) -> Unit = {}
-    ): String = withContext(Dispatchers.IO) {
+        onAttemptStarted: suspend () -> Unit,
+        onTextUpdate: suspend (String) -> Unit,
+    ): RoleAnswer = withContext(Dispatchers.IO) {
         val context = getApplication<Application>().applicationContext
-        val promptWithContext = appendSelectedConversationContext(sessionId, prompt)
+        val options = requireNotNull(currentCoroutineContext()[RoleAnswerOptions])
+        val sessionId = question.chatId
+        val selected = activeConversationContexts[sessionId].orEmpty()
+        val selectedSkillIds = selected.asSequence().filter {
+            it.sourceType == ContextSourceType.SKILL_KNOWLEDGE && it.sourceKind == character.id
+        }.map { it.sourceId }.toSet()
+        val redundantCore = if (selectedSkillIds.isEmpty()) null else runCatching {
+            appRuntime.skillKnowledgeRepository.listDocuments(character.id).firstOrNull {
+                it.assetPath == character.skillAssetPath && it.documentId in selectedSkillIds
+            }?.documentId
+        }.getOrNull()
+        val references = selected.filterNot {
+            it.sourceType == ContextSourceType.SKILL_KNOWLEDGE && it.sourceId == redundantCore
+        }
+        val promptWithContext = appendSelectedConversationContext(prompt, references)
         val mainSkillPrompt = com.elio.jianyu.skill.SkillLoader.loadSkill(
             context,
             character.skillAssetPath
         )
         val configuration = AiManager.configuration(context).configuration.value
-        val configuredModel = configuration.modelFor(AiUseCase.ROUNDTABLE_ANSWER)
-        val provider = attemptPlan.firstOrNull()?.provider ?: configuredModel.provider
-        val model = configuredModel.takeIf { it.provider == provider } ?: defaultModel(provider)
-        var skillKnowledgeText = ""
+        val model = options.model
+        check(attemptPlan.single().provider == model.provider) { "本轮没有与模型对应的 API Key" }
         var allSearchInfoText = ""
         val retrievalStarted = System.currentTimeMillis()
-        val retrievalCompleted = withTimeoutOrNull(ConversationTimeouts.RETRIEVAL_MS) {
+        val retrievalCompleted = if (options.search == SearchMode.OFF) true else withTimeoutOrNull(ConversationTimeouts.RETRIEVAL_MS) {
             withContext(ConversationKeyContext(null)) {
-                val retrievalQuery = chatRepo.getMessages(sessionId)
-                    .firstOrNull { it.id == activeQuestionRunIds[sessionId] }?.text ?: prompt
-                skillKnowledgeText = when (
-                    val retrieval = skillKnowledgeRetriever?.retrieve(
-                        ownerSkillId = character.id,
-                        sessionId = sessionId,
-                        currentUserInput = retrievalQuery,
-                        onAttemptStarted = { tracker.tryConsumeOptional() },
-                    )
-                ) {
-                    is SkillKnowledgeRetrievalResult.Available ->
-                        SkillKnowledgeContextFormatter.format(retrieval)
-                    else -> ""
-                }
-
-                val mode = _searchMode.value
+                val retrievalQuery = question.text
+                val mode = options.search
 
                 if (mode != SearchMode.OFF) {
                     val brokerPrompt = when (mode) {
@@ -1943,7 +1910,7 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
                                 tracker = tracker,
                                 operationName = "WebDecision",
                                 isRequired = false,
-                                reserveForRequired = reserveForRequired,
+                                reserveForRequired = 0,
                             ).outputText
                             AiProvider.DEEPSEEK -> DeepSeekTransport.createChatCompletion(
                                 context = context,
@@ -2041,7 +2008,7 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
                                     tracker = tracker,
                                     operationName = "GoogleSearch-${index + 1}",
                                     isRequired = false,
-                                    reserveForRequired = reserveForRequired
+                                    reserveForRequired = 0
                                 )
                             } catch (error: CancellationException) {
                                 throw error
@@ -2086,60 +2053,123 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
                 true
             }
         } ?: false
-        recordConversationPhase("retrieval", System.currentTimeMillis() - retrievalStarted, retrievalCompleted)
+        if (options.search != SearchMode.OFF) {
+            recordConversationPhase("web_retrieval", System.currentTimeMillis() - retrievalStarted, retrievalCompleted)
+        }
 
-        val referencesText = buildString {
+        val fixedInstruction = buildString {
             append(mainSkillPrompt)
-            if (skillKnowledgeText.isNotBlank()) {
-                append("\n\n")
-                append(skillKnowledgeText)
-            }
             append("\n\n=== 本次回答深度 ===\n")
-            append(thinkingIntensityDirective())
+            append(thinkingIntensityDirective(options.thinking))
             append(allSearchInfoText)
         }
-
-        if (provider == AiProvider.DEEPSEEK) {
-            val response = DeepSeekTransport.createChatCompletion(
-                context = context,
-                sessionId = sessionId,
-                attemptPlan = attemptPlan,
-                model = model,
-                systemInstruction = referencesText,
-                userContent = promptWithContext,
-                maxOutputTokens = budget.maxOutputTokensPerAnswer,
-                thinkingLevel = currentThinkingLevel(),
-                operationName = "MainAnswer-${character.id}",
-                tracker = tracker,
-                onAttemptStarted = onAttemptStarted,
-                onTextUpdate = onTextUpdate,
-            )
-            return@withContext response.choices.firstOrNull()?.message?.content
-                ?.takeIf(String::isNotBlank)
-                ?: throw IllegalStateException("DeepSeek 未返回可展示的模型文本")
-        }
-
-        geminiConversationResponder.answer(
-            sessionId = sessionId,
-            characterId = character.id,
-            questionId = requireNotNull(activeQuestionRunIds[sessionId]) { "缺少原问题标识" },
-            prompt = prompt,
-            selectedContext = appendSelectedConversationContext(sessionId, ""),
-            selectedSnapshotIds = Json.decodeFromString<List<String>>(activeConversationContextSnapshotIds[sessionId] ?: "[]"),
-            systemInstruction = referencesText,
-            model = model,
-            thinkingLevel = currentThinkingLevel(),
-            maxOutputTokens = budget.maxOutputTokensPerAnswer,
-            attemptPlan = attemptPlan,
-            tracker = tracker,
-            onAttemptStarted = onAttemptStarted,
-            onTextUpdate = onTextUpdate,
+        val checkpoint = database.chatDao().getConversationSummary(sessionId, character.id)
+        val snapshots = if (checkpoint != null) database.chatDao().getConversationContextSnapshots(
+            "dialog-session-$sessionId", "dialog-node-$sessionId", "dialog-question-",
+        ) else emptyList()
+        val history = RoleConversationHistory.build(priorMessages, character.id, checkpoint, snapshots)
+        val capacity = (MAX_EXECUTION_CONTEXT_CHARACTERS - promptWithContext.length - fixedInstruction.length - 2).coerceAtLeast(0)
+        val recent = history.recentWithin(minOf(capacity, RoleConversationHistory.MAX_CHARACTERS))
+        val skillBudget = minOf(SKILL_KNOWLEDGE_CONTEXT_BUDGET_CHARACTERS, capacity - recent.length)
+        val knowledge = prepareRoleSkillKnowledge(
+            options, character, question, priorMessages, skillBudget, selectedSkillIds, tracker,
         )
+        val olderBudget = minOf(capacity - recent.length - knowledge.text.length, RoleConversationHistory.MAX_CHARACTERS - recent.length)
+        val userContent = history.olderWithin(olderBudget) + recent + "\n\n" + promptWithContext
+        val referencesText = fixedInstruction + knowledge.text
+        val thinkingLevel = roundtableThinkingLevel(options.thinking)
+        val started: suspend () -> Unit = {
+            onAttemptStarted()
+            _skillSourcesByMessage.update { existing ->
+                (existing + (pendingMessageId to knowledge.sources)).toList().takeLast(100).toMap()
+            }
+        }
+        val answerStarted = System.currentTimeMillis()
+        var completed = false
+        try {
+            val answer = withTimeoutOrNull(ConversationTimeouts.ANSWER_MS) {
+                if (model.provider == AiProvider.DEEPSEEK) {
+                    val response = DeepSeekTransport.createChatCompletion(
+                        context, sessionId, attemptPlan, model, referencesText, userContent,
+                        maxOutputTokens = budget.maxOutputTokensPerAnswer,
+                        thinkingLevel = thinkingLevel,
+                        operationName = "MainAnswer-${character.id}",
+                        tracker = tracker,
+                        onAttemptStarted = started,
+                        onTextUpdate = onTextUpdate,
+                        singleSubmission = true,
+                    )
+                    val choice = response.choices.first()
+                    RoleAnswer(requireNotNull(choice.message?.content), truncated = choice.finishReason == "length")
+                } else {
+                    val response = GeminiInteractionsTransport.createInteraction(
+                        context = context,
+                        request = CreateInteractionRequest(
+                            model = model.modelId,
+                            input = JsonPrimitive(userContent),
+                            systemInstruction = referencesText,
+                            store = true,
+                            generationConfig = InteractionGenerationConfig(
+                                maxOutputTokens = budget.maxOutputTokensPerAnswer,
+                                thinkingLevel = model.geminiInteractionThinkingLevel(thinkingLevel),
+                                thinkingSummaries = "auto",
+                            ),
+                        ),
+                        sessionId = sessionId,
+                        attemptPlan = attemptPlan,
+                        tracker = tracker,
+                        operationName = "MainAnswer-${character.id}",
+                        onAttemptStarted = started,
+                        onTextUpdate = onTextUpdate,
+                        singleSubmission = true,
+                    )
+                    RoleAnswer(response.outputText, truncated = response.status == "incomplete")
+                }
+            } ?: throw ConversationStageTimeoutException("answer")
+            completed = true
+            answer
+        } finally {
+            recordConversationPhase("answer", System.currentTimeMillis() - answerStarted, completed)
+        }
     }
 
-    private fun currentThinkingLevel(): String = roundtableThinkingLevel(_thinkingIntensity.value)
+    private suspend fun prepareRoleSkillKnowledge(
+        options: RoleAnswerOptions,
+        character: Character,
+        question: Message,
+        priorMessages: List<Message>,
+        budget: Int,
+        includedDocumentIds: Set<String>,
+        tracker: RequestBudgetTracker,
+    ): PreparedSkillKnowledge {
+        val local = options.retrieval == SkillRetrievalMode.LOCAL
+        val query = if (local) {
+            conversationSkillQuery(priorMessages.lastOrNull { it.senderId == "user" }?.text, question.text)
+        } else question.text
+        val timeout = if (local) ConversationTimeouts.LOCAL_RETRIEVAL_MS else ConversationTimeouts.RETRIEVAL_MS
+        val started = System.currentTimeMillis()
+        val result = try {
+            withTimeoutOrNull(timeout) {
+                withContext(ConversationKeyContext(null)) {
+                    appRuntime.conversationSkillKnowledge.prepare(
+                        options.retrieval, character.id, question.chatId, query, budget,
+                        includedDocumentIds = includedDocumentIds,
+                        onAttemptStarted = { tracker.tryConsumeOptional() },
+                    )
+                }
+            } ?: PreparedSkillKnowledge.Unavailable
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            PrivacySafeLogger.e("RoundtableViewModel", "Skill retrieval unavailable", error)
+            PreparedSkillKnowledge.Unavailable
+        }
+        recordConversationPhase(if (local) "skill_local" else "skill_cloud", System.currentTimeMillis() - started,
+            !result.sources.unavailable)
+        return result
+    }
 
-    private fun thinkingIntensityDirective(): String = when (_thinkingIntensity.value) {
+    private fun thinkingIntensityDirective(intensity: String): String = when (intensity) {
         "极简" -> "优先直接结论与必要依据，保持简洁，不展开次要分支。"
         "深度" -> "充分检查关键假设、证据、适用条件与风险，再给出结构化结论。"
         else -> "给出清晰结论、核心依据、主要条件与可执行下一步。"

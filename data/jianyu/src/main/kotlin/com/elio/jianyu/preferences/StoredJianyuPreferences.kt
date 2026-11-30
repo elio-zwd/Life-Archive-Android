@@ -13,5 +13,6 @@ class StoredJianyuPreferences(context: Context) : JianyuPreferences {
     override fun setHighContrastText(enabled: Boolean) = AppPreferences.setHighContrastText(context, enabled)
     override fun setShowMessageTimestamps(enabled: Boolean) = AppPreferences.setShowMessageTimestamps(context, enabled)
     override fun setConfirmSensitiveContext(enabled: Boolean) = AppPreferences.setConfirmSensitiveContext(context, enabled)
+    override fun setSkillRetrievalMode(mode: SkillRetrievalMode) = AppPreferences.setSkillRetrievalMode(context, mode)
     override fun reset() = AppPreferences.reset(context)
 }

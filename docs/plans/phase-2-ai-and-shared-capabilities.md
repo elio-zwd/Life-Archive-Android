@@ -1,5 +1,7 @@
 # 第二期：单 App 整合与共用 Markdown
 
+2026-11-30 维护范围补充：见域普通文字对话默认使用本地 Skill 检索，并在设置提供云端 Gemini 方式。两种方式使用同一全文优先的资料组包规则。每个角色每次明确发送或重试只提交一次主回答。实现、索引重建入口和验证边界见[见域本地 Skill 检索](../engineering/jianyu-local-skill-retrieval.md)。
+
 记录日期：2026-10-17；架构与实施顺序确认：2026-11-09。
 
 状态：二期已接入真实见域业务、悬浮切换、共用消息渲染、完整迁移与独立恢复，电脑定向交付检查通过。小米 14 Ultra 真机验证已由用户确认，[验收清单](../testing/phase-2-manual-acceptance.md)保留逐项历史记录。初始差距保留在[整合基线](../engineering/phase-2-integration-baseline.md)，Life 共用渲染的早期实现见[阶段记录](../engineering/phase-2-shared-markdown-handoff.md)。

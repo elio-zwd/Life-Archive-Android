@@ -8,6 +8,7 @@ import com.elio.jianyu.domain.Message
 import com.elio.jianyu.domain.MessageAnswerStatus
 import com.elio.jianyu.skill.catalog.OfficialSkillDefinition
 import com.elio.jianyu.skill.role.officialSkillVisualAssetPath
+import com.elio.jianyu.skill.knowledge.ConversationSkillSources
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -30,6 +31,7 @@ internal fun mapDialogUiState(
     showMessageTimestamps: Boolean = true,
     characterGroups: List<CharacterGroup> = emptyList(),
     lifeCitations: Map<Long, List<LifeCitation>> = emptyMap(),
+    skillSources: Map<Long, ConversationSkillSources> = emptyMap(),
 ): DialogUiState {
     val legacyRoleById = characters.associate { character ->
         character.id to character.toSkillRoleUiModel(character.id in participantIds)
@@ -91,9 +93,9 @@ internal fun mapDialogUiState(
         ),
         activeRoles = activeRoles,
         messages = messages.map { message ->
-            message.toDialogMessage(roleById, showMessageTimestamps, lifeCitations[message.id].orEmpty())
+            message.toDialogMessage(roleById, showMessageTimestamps, lifeCitations[message.id].orEmpty(), skillSources[message.id])
         },
-        visibleMessages = buildDialogTimeline(messages, roleById, showMessageTimestamps, lifeCitations),
+        visibleMessages = buildDialogTimeline(messages, roleById, showMessageTimestamps, lifeCitations, skillSources),
         searchState = DialogSearchState(
             enabled = searchEnabled,
             statusText = if (searchEnabled) "已开" else "已关",
@@ -131,12 +133,13 @@ internal fun buildDialogTimeline(
     roleById: Map<String, SkillRoleUiModel>,
     showTimestamps: Boolean,
     lifeCitations: Map<Long, List<LifeCitation>> = emptyMap(),
+    skillSources: Map<Long, ConversationSkillSources> = emptyMap(),
 ): List<DialogTimelineItem> {
     val result = mutableListOf<DialogTimelineItem>()
     val groups = linkedMapOf<Long, MutableList<DialogMessageItem.SkillMessage>>()
     val userMessageIds = messages.asSequence().filter { it.senderId == "user" }.map { it.id }.toSet()
     messages.forEach { message ->
-        val mapped = message.toDialogMessage(roleById, showTimestamps, lifeCitations[message.id].orEmpty())
+        val mapped = message.toDialogMessage(roleById, showTimestamps, lifeCitations[message.id].orEmpty(), skillSources[message.id])
         val questionId = message.questionMessageId
         if (mapped is DialogMessageItem.SkillMessage && questionId != null &&
             message.responseMode == "INDEPENDENT" &&
@@ -189,6 +192,7 @@ private fun Message.toDialogMessage(
     roleById: Map<String, SkillRoleUiModel>,
     showTimestamp: Boolean,
     lifeCitations: List<LifeCitation>,
+    skillSources: ConversationSkillSources?,
 ): DialogMessageItem = if (senderId == "user") {
     DialogMessageItem.UserMessage(
         id = id.toString(),
@@ -215,11 +219,13 @@ private fun Message.toDialogMessage(
         isStreaming = isPending,
         questionId = questionMessageId?.takeIf { responseMode == "INDEPENDENT" }?.toString(),
         lifeCitations = lifeCitations,
+        skillSources = skillSources,
         answerStatus = when (answerStatus) {
             MessageAnswerStatus.WAITING -> DialogAnswerStatus.WAITING
             MessageAnswerStatus.GENERATING -> DialogAnswerStatus.GENERATING
             MessageAnswerStatus.STOPPED -> DialogAnswerStatus.STOPPED
             MessageAnswerStatus.FAILED -> DialogAnswerStatus.FAILED
+            MessageAnswerStatus.TRUNCATED -> DialogAnswerStatus.TRUNCATED
             else -> DialogAnswerStatus.COMPLETED
         },
     )

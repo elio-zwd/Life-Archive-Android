@@ -88,6 +88,7 @@ fun DialogRoute(
     val currentSession by viewModel.currentSession.collectAsStateWithLifecycle()
     val normalMessages by viewModel.currentMessages.collectAsStateWithLifecycle()
     val lifeTurns by viewModel.currentLifeTurns.collectAsStateWithLifecycle()
+    val skillSources by viewModel.skillSourcesByMessage.collectAsStateWithLifecycle()
     val characters by viewModel.allCharacters.collectAsStateWithLifecycle()
     val characterGroups by viewModel.allGroups.collectAsStateWithLifecycle()
     val participantIds by viewModel.currentParticipantIds.collectAsStateWithLifecycle()
@@ -230,6 +231,7 @@ fun DialogRoute(
         showMessageTimestamps = appPreferences.showMessageTimestamps,
         characterGroups = characterGroups,
         lifeCitations = visibleLifeTurns.associate { it.answer.id to it.citations },
+        skillSources = skillSources,
     ).copy(lifeSelectionCount = lifeSelection.size, lifeAutoSearch = lifeAutoSearch)
 
     fun sendOrdinary(text: String): Boolean {

@@ -14,6 +14,7 @@ object MessageAnswerStatus {
     const val COMPLETED = "COMPLETED"
     const val STOPPED = "STOPPED"
     const val FAILED = "FAILED"
+    const val TRUNCATED = "TRUNCATED"
 }
 
 

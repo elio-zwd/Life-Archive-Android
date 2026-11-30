@@ -286,6 +286,9 @@ object GeminiRestTransport {
         createService(conversationClient)
     }
 
+    internal val singleConversationClient by lazy { conversationClient.singleSubmissionClient() }
+    internal val singleConversationService by lazy { createService(singleConversationClient) }
+
     private fun createService(client: OkHttpClient): GeminiApiService {
         val json = Json {
             ignoreUnknownKeys = true

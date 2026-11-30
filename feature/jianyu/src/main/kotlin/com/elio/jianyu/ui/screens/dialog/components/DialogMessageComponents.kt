@@ -56,6 +56,7 @@ import com.elio.jianyu.ui.LocalLifeKnowledge
 import com.elio.jianyu.ui.components.UserAvatar
 import com.elio.jianyu.ui.screens.dialog.DialogEvent
 import com.elio.jianyu.ui.screens.dialog.DialogAnswerStatus
+import com.elio.jianyu.skill.knowledge.ConversationSkillSource
 import com.elio.jianyu.ui.screens.dialog.DialogIcons
 import com.elio.jianyu.ui.screens.dialog.DialogMessageItem
 import com.elio.jianyu.ui.screens.dialog.DialogTimelineItem
@@ -177,6 +178,7 @@ fun SkillMessageCard(
                     DialogAnswerStatus.GENERATING -> "生成中"
                     DialogAnswerStatus.STOPPED -> "已停止"
                     DialogAnswerStatus.FAILED -> "生成失败"
+                    DialogAnswerStatus.TRUNCATED -> "回答已截断"
                     DialogAnswerStatus.COMPLETED -> null
                 }
                 if (statusLabel != null) {
@@ -279,6 +281,35 @@ fun SkillMessageCard(
                         }
                     }
 
+                    if (message.answerStatus == DialogAnswerStatus.TRUNCATED) {
+                        Text(
+                            "可在输入框继续向此角色追问。",
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    message.skillSources?.takeIf { !message.isStreaming }?.let { sources ->
+                        Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+                            if (sources.unavailable) {
+                                Text("本轮未附带自动 Skill 资料", style = MaterialTheme.typography.bodySmall)
+                            }
+                            if (sources.files.isNotEmpty()) {
+                                Text("本轮 Skill 资料", style = MaterialTheme.typography.labelMedium)
+                                sources.files.forEach { file ->
+                                    val coverage = when (file.coverage) {
+                                        ConversationSkillSource.Coverage.FULL -> "已附全文"
+                                        ConversationSkillSource.Coverage.SECTIONS -> "已附小节 · " + file.sections.joinToString(" / ")
+                                        ConversationSkillSource.Coverage.OMITTED -> "因预算省略"
+                                    }
+                                    Text(
+                                        "${file.title} · $coverage",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
                     if (message.lifeCitations.isNotEmpty() && !message.isStreaming && message.text.isNotBlank()) {
                         Column(Modifier.padding(horizontal = 12.dp)) {
                             Text("本轮使用的 Life 资料", style = MaterialTheme.typography.labelMedium)

@@ -9,4 +9,8 @@ internal data class SkillKnowledgeManifest(
     val vectorDimension: Int,
     val vectorEncoding: String,
     val skills: List<SkillKnowledgeSkill>,
+    val sourceManifestSha256: String? = null,
+    val modelSha256: String? = null,
+    val tokenizerSha256: String? = null,
+    val vectorSha256: String? = null,
 )

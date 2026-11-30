@@ -14,6 +14,7 @@ object AppPreferences {
     private const val HIGH_CONTRAST = "high_contrast_text"
     private const val SHOW_TIMESTAMPS = "show_message_timestamps"
     private const val CONFIRM_SENSITIVE = "confirm_sensitive_context"
+    private const val SKILL_RETRIEVAL = "skill_retrieval_mode"
 
     private val _state = MutableStateFlow(AppPreferencesState())
     val state: StateFlow<AppPreferencesState> = _state.asStateFlow()
@@ -21,6 +22,7 @@ object AppPreferences {
     @Synchronized
     fun initialize(context: Context) {
         val prefs = context.applicationContext.jianyuPreferences(PREFS, Context.MODE_PRIVATE)
+        val storedSkillRetrieval = prefs.getString(SKILL_RETRIEVAL, null)
         _state.value = AppPreferencesState(
             themeMode = prefs.getString(THEME, ThemeMode.SYSTEM.name)
                 ?.let { value -> ThemeMode.entries.firstOrNull { it.name == value } }
@@ -35,6 +37,8 @@ object AppPreferences {
             highContrastText = prefs.getBoolean(HIGH_CONTRAST, false),
             showMessageTimestamps = prefs.getBoolean(SHOW_TIMESTAMPS, true),
             confirmSensitiveContext = prefs.getBoolean(CONFIRM_SENSITIVE, true),
+            skillRetrievalMode = SkillRetrievalMode.entries.firstOrNull { it.name == storedSkillRetrieval }
+                ?: SkillRetrievalMode.LOCAL,
         )
     }
 
@@ -66,6 +70,10 @@ object AppPreferences {
         it.copy(confirmSensitiveContext = enabled)
     }
 
+    fun setSkillRetrievalMode(context: Context, mode: SkillRetrievalMode) = update(context) {
+        it.copy(skillRetrievalMode = mode)
+    }
+
     fun reset(context: Context): Boolean {
         val committed = context.applicationContext.jianyuPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
@@ -88,6 +96,7 @@ object AppPreferences {
             .putBoolean(HIGH_CONTRAST, next.highContrastText)
             .putBoolean(SHOW_TIMESTAMPS, next.showMessageTimestamps)
             .putBoolean(CONFIRM_SENSITIVE, next.confirmSensitiveContext)
+            .putString(SKILL_RETRIEVAL, next.skillRetrievalMode.name)
             .apply()
         _state.value = next
     }

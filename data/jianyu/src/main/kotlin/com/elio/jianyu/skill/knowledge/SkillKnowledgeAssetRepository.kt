@@ -7,7 +7,7 @@ import java.nio.ByteOrder
 import java.security.MessageDigest
 import kotlinx.serialization.json.Json
 
-private class AndroidSkillKnowledgeAssetReader(
+internal class AndroidSkillKnowledgeAssetReader(
     context: Context,
 ) : SkillKnowledgeAssetReader {
     private val assets = context.applicationContext.assets
@@ -18,6 +18,7 @@ private class AndroidSkillKnowledgeAssetReader(
 
 class SkillKnowledgeAssetRepository(
     private val assetReader: SkillKnowledgeAssetReader,
+    private val localIndex: Boolean = false,
 ) : SkillKnowledgeRepository {
     constructor(context: Context) : this(AndroidSkillKnowledgeAssetReader(context))
 
@@ -26,25 +27,37 @@ class SkillKnowledgeAssetRepository(
         coerceInputValues = true
     }
 
+    private val root = if (localIndex) LOCAL_SKILL_ASSET_DIR else "skill_knowledge"
     private val manifest: SkillKnowledgeManifest by lazy {
         val decoded = json.decodeFromString<SkillKnowledgeManifest>(
-            assetReader.readBytes(MANIFEST_PATH).toString(Charsets.UTF_8),
+            assetReader.readBytes("$root/manifest.json").toString(Charsets.UTF_8),
         )
         check(decoded.schemaVersion == 1) { "不支持的 Skill Knowledge manifest 版本" }
-        check(decoded.model == GEMINI_SKILL_KNOWLEDGE_EMBEDDING_MODEL) {
+        check(decoded.model == if (localIndex) LOCAL_SKILL_MODEL_ID else GEMINI_SKILL_KNOWLEDGE_EMBEDDING_MODEL) {
             "Skill Knowledge embedding 模型不匹配"
         }
-        check(decoded.vectorDimension == SKILL_KNOWLEDGE_EMBEDDING_DIMENSION) {
+        check(decoded.vectorDimension == if (localIndex) LOCAL_SKILL_VECTOR_DIMENSION else SKILL_KNOWLEDGE_EMBEDDING_DIMENSION) {
             "Skill Knowledge embedding 维度不匹配"
         }
         check(decoded.vectorEncoding == "float32-le") {
             "Skill Knowledge vector encoding 不匹配"
         }
+        if (localIndex) {
+            check(decoded.modelSha256 == LOCAL_SKILL_MODEL_HASH && decoded.tokenizerSha256 == LOCAL_SKILL_TOKENIZER_HASH) {
+                "本地索引与随包模型版本不一致"
+            }
+            val source = assetReader.readBytes("skill_knowledge/manifest.json").toString(Charsets.UTF_8)
+            check(decoded.sourceManifestSha256 == sha256(source.normalizeNewlines())) {
+                "本地 Skill 索引与资料目录不一致"
+            }
+        }
         decoded
     }
 
     private val indexBytes: ByteArray by lazy {
-        assetReader.readBytes(INDEX_PATH)
+        assetReader.readBytes("$root/index-v1.bin").also {
+            if (localIndex) check(manifest.vectorSha256 == skillAssetSha256(it)) { "本地 Skill 向量索引校验失败" }
+        }
     }
 
     override fun listSkills(): List<SkillKnowledgeSkill> = manifest.skills
@@ -107,15 +120,8 @@ class SkillKnowledgeAssetRepository(
     private fun String.normalizeNewlines(): String =
         replace("\r\n", "\n").replace('\r', '\n')
 
-    private fun sha256(content: String): String =
-        MessageDigest.getInstance("SHA-256")
-            .digest(content.toByteArray(Charsets.UTF_8))
-            .joinToString(separator = "") { byte ->
-                "%02x".format(byte.toInt() and 0xff)
-            }
-
-    private companion object {
-        const val MANIFEST_PATH = "skill_knowledge/manifest.json"
-        const val INDEX_PATH = "skill_knowledge/index-v1.bin"
-    }
+    private fun sha256(content: String): String = skillAssetSha256(content.toByteArray(Charsets.UTF_8))
 }
+
+internal fun skillAssetSha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256")
+    .digest(bytes).joinToString(separator = "") { byte -> "%02x".format(byte.toInt() and 0xff) }

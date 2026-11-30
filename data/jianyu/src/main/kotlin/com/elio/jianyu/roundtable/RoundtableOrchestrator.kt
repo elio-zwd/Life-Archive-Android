@@ -8,6 +8,7 @@ import com.elio.jianyu.network.AiManager
 import com.elio.jianyu.network.AiUseCase
 import com.elio.jianyu.network.keys.ApiKeyLease
 import com.elio.jianyu.network.keys.ConversationKeyCoordinator
+import com.elio.jianyu.network.AiProvider
 import com.elio.jianyu.network.keys.ConversationKeyContext
 import com.elio.jianyu.network.keys.ConversationKeyReservation
 import com.elio.jianyu.telemetry.PrivacySafeLogger
@@ -45,47 +46,18 @@ interface RoundtableDatabaseGateway {
 }
 
 interface CharacterAnswerGateway {
-    fun preferredKeyId(sessionId: Long, characterId: String): String? = null
-
-    suspend fun prepareQuestion(sessionId: Long, questionRunId: Long, responseMode: TranscriptBuilder.ResponseMode) {}
-
-    suspend fun callGeminiApi(
+    suspend fun answer(
         character: Character,
         prompt: String,
+        question: Message,
+        priorMessages: List<Message>,
+        pendingMessageId: Long,
         attemptPlan: List<ApiKeyLease>,
         tracker: RequestBudgetTracker,
         budget: RoundtableBudget,
-        sessionId: Long,
-        isRequired: Boolean = true,
-        reserveForRequired: Int = 0
-    ): String
-
-    suspend fun callGeminiApiStreaming(
-        character: Character,
-        prompt: String,
-        attemptPlan: List<ApiKeyLease>,
-        tracker: RequestBudgetTracker,
-        budget: RoundtableBudget,
-        sessionId: Long,
-        isRequired: Boolean = true,
-        reserveForRequired: Int = 0,
         onAttemptStarted: suspend () -> Unit,
         onTextUpdate: suspend (String) -> Unit
-    ): String {
-        onAttemptStarted()
-        val response = callGeminiApi(
-            character = character,
-            prompt = prompt,
-            attemptPlan = attemptPlan,
-            tracker = tracker,
-            budget = budget,
-            sessionId = sessionId,
-            isRequired = isRequired,
-            reserveForRequired = reserveForRequired
-        )
-        onTextUpdate(response)
-        return response
-    }
+    ): RoleAnswer
 
     suspend fun getEmbedding(
         context: Context,
@@ -175,8 +147,10 @@ class RoundtableOrchestrator(
     private val delayProvider: DelayProvider = DefaultDelayProvider,
     private val minIntervalMs: Long = 1000L,
     private val characterTimeoutMs: Long = ConversationTimeouts.CHARACTER_MS,
-    private val createAttemptPlan: (Context, Long) -> List<ApiKeyLease> = { ctx, sessionId ->
-        AiManager.keysForUseCase(ctx, AiUseCase.ROUNDTABLE_ANSWER).createAttemptPlan(sessionId)
+    private val createAttemptPlan: (Context, Long, AiProvider?) -> List<ApiKeyLease> = { ctx, sessionId, provider ->
+        val keys = if (provider != null) AiManager.keys(ctx, provider)
+            else AiManager.keysForUseCase(ctx, AiUseCase.ROUNDTABLE_ANSWER)
+        keys.createAttemptPlan(sessionId)
     },
     private val independentStartIntervalMs: Long = 3000L,
     private val nanoTime: () -> Long = System::nanoTime,
@@ -203,6 +177,8 @@ class RoundtableOrchestrator(
         val tracker = budgetManager.getTracker(questionRunId)
         val answered = budgetManager.getAnsweredCharacters(questionRunId)
         val budget = budgetManager.budget
+        val provider = currentCoroutineContext()[RoleAnswerOptions]?.model?.provider
+        fun availableKeys() = createAttemptPlan(context, sessionId, provider)
 
         try {
             val availableCharacters = dbGateway.getCharacters()
@@ -254,7 +230,7 @@ class RoundtableOrchestrator(
             val answeredInTargetRound = messagesSinceRun
                 .filter {
                     it.roundIndex == currentRound &&
-                        !it.isPending && it.answerStatus == MessageAnswerStatus.COMPLETED
+                        !it.isPending && it.answerStatus in settledAnswerStatuses
                 }
                 .map { it.senderId }
                 .toSet()
@@ -285,7 +261,6 @@ class RoundtableOrchestrator(
             }
             var remainingStatus = MessageAnswerStatus.FAILED
             try {
-                answerGateway.prepareQuestion(sessionId, questionRunId, responseMode)
                 suspend fun answerCharacter(
                     character: Character,
                     reservation: ConversationKeyReservation?,
@@ -309,13 +284,13 @@ class RoundtableOrchestrator(
                         } else {
                             latestMessages
                         }
-                        val attemptPlan = reservation?.attemptPlan() ?: createAttemptPlan(context, sessionId)
+                        val attemptPlan = reservation?.attemptPlan() ?: availableKeys()
                         val transcript = TranscriptBuilder.build(
                             messages = transcriptMessages,
                             currentCharacter = character,
                             roundIndex = currentRound,
                             responseMode = responseMode,
-                            includePriorUsers = attemptPlan.firstOrNull()?.provider != com.elio.jianyu.network.AiProvider.GEMINI,
+                            includePriorUsers = false,
                         )
                         if (attemptPlan.isEmpty()) {
                             throw IllegalStateException("No available API key plan")
@@ -325,19 +300,18 @@ class RoundtableOrchestrator(
                         val requestTimeoutMs = ((deadline - nanoTime()) / 1_000_000L).coerceAtLeast(0L)
                         val reply = withTimeoutOrNull(requestTimeoutMs) {
                             withContext(
-                                ConversationDeadline(System.nanoTime() + requestTimeoutMs * 1_000_000L) +
-                                    ConversationKeyContext(reservation) +
+                                ConversationKeyContext(reservation) +
                                     (com.elio.jianyu.telemetry.DiagnosticContext.current() ?: com.elio.jianyu.telemetry.DiagnosticContext()).copy(characterId = character.id),
                             ) {
-                                answerGateway.callGeminiApiStreaming(
+                                answerGateway.answer(
                                     character = character,
                                     prompt = transcript,
-                                    attemptPlan = attemptPlan,
+                                    question = latestMessages[currentQuestionIndex],
+                                    priorMessages = latestMessages.take(currentQuestionIndex),
+                                    pendingMessageId = pendingMessageId,
+                                    attemptPlan = attemptPlan.take(1),
                                     tracker = tracker,
                                     budget = budget,
-                                    sessionId = sessionId,
-                                    isRequired = true,
-                                    reserveForRequired = 0,
                                     onAttemptStarted = {
                                         latestPartialText = ""
                                         dbGateway.updatePendingMessageText(
@@ -367,7 +341,8 @@ class RoundtableOrchestrator(
                             failed.add(character.id)
                             timedOut.add(character.id)
                         } else {
-                            dbGateway.completePendingMessage(pendingMessageId, reply)
+                            val status = if (reply.truncated) MessageAnswerStatus.TRUNCATED else MessageAnswerStatus.COMPLETED
+                            dbGateway.completePendingMessage(pendingMessageId, reply.text, status)
                             completed.add(character.id)
                             answered.add(character.id)
                         }
@@ -399,7 +374,7 @@ class RoundtableOrchestrator(
                 }
 
                 if (responseMode == TranscriptBuilder.ResponseMode.INDEPENDENT) {
-                    val keys = ConversationKeyCoordinator { createAttemptPlan(context, sessionId) }
+                    val keys = ConversationKeyCoordinator(::availableKeys)
                     val slots = Semaphore(2)
                     // 准入由单一调度协程决定，不能依赖并发完成的 answered.size 检查角色上限。
                     val admitted = answered.toMutableSet()
@@ -419,7 +394,7 @@ class RoundtableOrchestrator(
                                 }
                                 var preparationError: Exception? = null
                                 try {
-                                    reservation = keys.reserve(answerGateway.preferredKeyId(sessionId, character.id))
+                                    reservation = keys.reserve(null)
                                 } catch (error: CancellationException) {
                                     throw error
                                 } catch (error: Exception) {
@@ -517,7 +492,7 @@ class RoundtableOrchestrator(
 
         val sortedCharacters = if (semanticRoutingEnabled) {
             try {
-                val attemptPlan = createAttemptPlan(context, sessionId)
+            val attemptPlan = createAttemptPlan(context, sessionId, currentCoroutineContext()[RoleAnswerOptions]?.model?.provider)
                 val questionVector = withTimeoutOrNull(ConversationTimeouts.RETRIEVAL_MS) {
                     answerGateway.getEmbedding(
                         context = context,
@@ -564,7 +539,7 @@ class RoundtableOrchestrator(
     ): Int {
         if (messagesSinceRun.isEmpty()) return 1
         val completedMessages = messagesSinceRun.filter {
-            !it.isPending && it.answerStatus == MessageAnswerStatus.COMPLETED
+            !it.isPending && it.answerStatus in settledAnswerStatuses
         }
         val maxRound = completedMessages.maxOfOrNull { it.roundIndex } ?: 1
         val answeredInCurrentRound = completedMessages
@@ -592,3 +567,5 @@ class RoundtableOrchestrator(
         return if (denominator == 0.0) 0f else (dotProduct / denominator).toFloat()
     }
 }
+
+private val settledAnswerStatuses = setOf(MessageAnswerStatus.COMPLETED, MessageAnswerStatus.TRUNCATED)

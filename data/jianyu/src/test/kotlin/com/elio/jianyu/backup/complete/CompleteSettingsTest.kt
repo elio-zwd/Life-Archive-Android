@@ -2,6 +2,9 @@ package com.elio.jianyu.backup.complete
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.elio.jianyu.preferences.SkillRetrievalMode
+import com.elio.jianyu.preferences.StoredJianyuPreferences
+import com.elio.jianyu.storage.jianyuPreferences
 import java.util.UUID
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -13,6 +16,24 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class CompleteSettingsTest {
+    @Test fun skillRetrievalDefaultsToLocalAfterLegacyRestoreAndPersistsCloudChoice() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = { name: String -> context.jianyuPreferences(name, Context.MODE_PRIVATE) }
+        val store = StoredJianyuPreferences(context)
+        assertTrue(store.reset())
+        val legacy = CompleteSettings.capture(prefs)
+        assertEquals(SkillRetrievalMode.LOCAL, store.state.value.skillRetrievalMode)
+        store.setSkillRetrievalMode(SkillRetrievalMode.CLOUD)
+        val exported = CompleteSettings.capture(prefs)
+        assertEquals(SkillRetrievalMode.CLOUD, StoredJianyuPreferences(context).state.value.skillRetrievalMode)
+
+        CompleteSettings.apply(legacy, prefs)
+        assertEquals(SkillRetrievalMode.LOCAL, StoredJianyuPreferences(context).state.value.skillRetrievalMode)
+        CompleteSettings.apply(exported, prefs)
+        assertEquals(SkillRetrievalMode.CLOUD, StoredJianyuPreferences(context).state.value.skillRetrievalMode)
+        assertTrue(store.reset())
+    }
+
     @Test fun legacyAiSettingsAreValidatedButCannotRollbackSharedConfiguration() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val prefix = java.util.UUID.randomUUID().toString()

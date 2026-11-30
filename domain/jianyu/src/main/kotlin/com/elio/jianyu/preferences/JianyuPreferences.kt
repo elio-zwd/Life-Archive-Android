@@ -11,5 +11,6 @@ interface JianyuPreferences {
     fun setHighContrastText(enabled: Boolean)
     fun setShowMessageTimestamps(enabled: Boolean)
     fun setConfirmSensitiveContext(enabled: Boolean)
+    fun setSkillRetrievalMode(mode: SkillRetrievalMode)
     fun reset(): Boolean
 }

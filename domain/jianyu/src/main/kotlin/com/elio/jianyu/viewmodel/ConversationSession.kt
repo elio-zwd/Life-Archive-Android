@@ -5,6 +5,7 @@ import com.elio.jianyu.execution.SearchMode
 import com.elio.jianyu.network.ApiKeySummary
 import com.elio.jianyu.network.AiModel
 import com.elio.jianyu.skill.knowledge.SkillKnowledgeSelection
+import com.elio.jianyu.skill.knowledge.ConversationSkillSources
 import kotlinx.coroutines.flow.StateFlow
 
 /** 会话运行的公开状态与命令；页面离开不代表结束会话或取消生成。 */
@@ -19,6 +20,7 @@ interface ConversationSession {
     val archivedSessionIds: StateFlow<Set<Long>>
     val currentMessages: StateFlow<List<Message>>
     val currentLifeTurns: StateFlow<List<LifeDialogueTurn>>
+    val skillSourcesByMessage: StateFlow<Map<Long, ConversationSkillSources>>
     val isRoundtableRunning: StateFlow<Boolean>
     val retryableRoundtableState: StateFlow<RetryableRoundtableState?>
     val typingCharacterIds: StateFlow<Set<String>>

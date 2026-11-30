@@ -4,6 +4,10 @@ import android.content.Context
 import com.elio.jianyu.execution.NoExecutionApiKeyException
 import com.elio.jianyu.roundtable.RequestBudgetTracker
 import java.io.IOException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -94,19 +98,24 @@ object GeminiEmbeddingTransport {
                 .header("x-goog-api-key", secret)
                 .post(requestBody)
                 .build()
-            GeminiRestTransport.okHttpClient
-                .newCall(httpRequest)
-                .execute()
-                .use { response ->
-                    if (!response.isSuccessful) {
-                        throw IOException(
-                            "Gemini Embedding request failed with HTTP ${response.code}",
-                        )
-                    }
-                    val body = response.body?.string()
-                        ?: throw IOException("Gemini Embedding response body is empty")
-                    parseSkillKnowledgeEmbedding(body)
+            coroutineScope {
+                val call = GeminiRestTransport.okHttpClient.newCall(httpRequest)
+                val cancellation = launch(start = CoroutineStart.UNDISPATCHED) {
+                    try { awaitCancellation() } finally { call.cancel() }
                 }
+                try {
+                    call.execute().use { response ->
+                        if (!response.isSuccessful) {
+                            throw IOException("Gemini Embedding request failed with HTTP ${response.code}")
+                        }
+                        val body = response.body?.string()
+                            ?: throw IOException("Gemini Embedding response body is empty")
+                        parseSkillKnowledgeEmbedding(body)
+                    }
+                } finally {
+                    cancellation.cancel()
+                }
+            }
         }
     }
 }

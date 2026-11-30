@@ -1,5 +1,7 @@
 package com.elio.jianyu.ui.screens.dialog
 
+import com.elio.jianyu.skill.knowledge.ConversationSkillSources
+
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
 import com.elio.jianyu.domain.LifeCitation
@@ -314,10 +316,11 @@ sealed interface DialogMessageItem {
         val questionId: String? = null,
         val answerStatus: DialogAnswerStatus = DialogAnswerStatus.COMPLETED,
         val lifeCitations: List<LifeCitation> = emptyList(),
+        val skillSources: ConversationSkillSources? = null,
     ) : DialogMessageItem
 }
 
-enum class DialogAnswerStatus { WAITING, GENERATING, COMPLETED, STOPPED, FAILED }
+enum class DialogAnswerStatus { WAITING, GENERATING, COMPLETED, STOPPED, FAILED, TRUNCATED }
 
 sealed interface DialogTimelineItem {
     val id: String

@@ -1,5 +1,9 @@
 # 当前验证方法
 
+## 见域本地 Skill 检索
+
+PowerShell 7 下执行 `pwsh.exe -NoProfile -File .\tools\skill-knowledge\Build-LocalSkillIndex.ps1 -Verify`，核对固定权重、索引与原文校验值和 18 题本地检索样本。Android 单测检查设置往返、全文组包与单次提交。飞行模式耗时由目标机上的 `LocalSkillRetrievalDeviceTest` 单独记录。见[索引和交付说明](../engineering/jianyu-local-skill-retrieval.md)。
+
 ## 宠物核心与公共 AI（无设备）
 
 Windows 10 x64、PowerShell 7、已有 JDK 17 下运行 `pwsh.exe -NoProfile -File .\verify-companion.ps1`。`-Help` 查看入口，`-WhatIf` 仅预演；`-EvidenceDir` 指定仓库外证据目录。脚本执行公共 AI／宠物与见域回归、定向宿主测试、架构、相关 Debug Lint 和 APK 构建，并从真实测试 XML 核对数量与失败项；NO-SOURCE 或全部跳过不算通过。不会调用 ADB、安装环境或读取真实资料。

@@ -14,6 +14,7 @@ import com.elio.jianyu.ui.components.JianyuStateCard
 import com.elio.jianyu.preferences.AppPreferencesState
 import com.elio.jianyu.preferences.ContentDensityMode
 import com.elio.jianyu.preferences.FontSizeMode
+import com.elio.jianyu.preferences.SkillRetrievalMode
 import com.elio.jianyu.preferences.ThemeMode
 
 object SettingsShellTestTags {
@@ -45,6 +46,7 @@ fun SettingsRoute(
         onHighContrastChange = { preferencesStore.setHighContrastText(it) },
         onSensitiveContextChange = { preferencesStore.setConfirmSensitiveContext(it) },
         onTimestampChange = { preferencesStore.setShowMessageTimestamps(it) },
+        onSkillRetrievalChange = { preferencesStore.setSkillRetrievalMode(it) },
     )
 }
 
@@ -61,6 +63,7 @@ fun SettingsScreen(
     onHighContrastChange: (Boolean) -> Unit = {},
     onSensitiveContextChange: (Boolean) -> Unit = {},
     onTimestampChange: (Boolean) -> Unit = {},
+    onSkillRetrievalChange: (SkillRetrievalMode) -> Unit = {},
 ) {
     JianyuPageShell(
         title = "设置",
@@ -140,6 +143,16 @@ fun SettingsScreen(
         androidx.compose.material3.Text(
             text = "模型与 API Key",
             style = androidx.compose.material3.MaterialTheme.typography.titleMedium,
+        )
+        SettingsChoiceRow(
+            title = "Skill 资料检索",
+            value = if (preferences.skillRetrievalMode == SkillRetrievalMode.LOCAL) "本地模型" else "云端 Gemini",
+            onClick = {
+                onSkillRetrievalChange(
+                    if (preferences.skillRetrievalMode == SkillRetrievalMode.LOCAL) SkillRetrievalMode.CLOUD
+                    else SkillRetrievalMode.LOCAL,
+                )
+            },
         )
         JianyuStateCard(
             title = "AI 管理",

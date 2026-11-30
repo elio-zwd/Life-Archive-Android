@@ -17,6 +17,8 @@ import com.elio.jianyu.telemetry.TelemetryRepository
 import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -83,11 +85,10 @@ object GeminiInteractionsTransport {
         onAttemptStarted: suspend () -> Unit = {},
         onTextUpdate: suspend (String) -> Unit = {},
         allowFallbackGeneration: Boolean = true,
+        singleSubmission: Boolean = false,
     ): StreamedInteraction {
         TelemetryRepository.init(context)
         val telemetryPhase = when {
-            operationName == "ConversationCompaction" -> "compaction_stream"
-            operationName.startsWith("ContinueAnswer-") -> "continuation_stream"
             operationName == "JianyuExecution" -> "execution_stream"
             else -> "answer_stream"
         }
@@ -99,7 +100,7 @@ object GeminiInteractionsTransport {
         }
         return AiManager.requests(context, AiProvider.GEMINI).execute(
             sessionId = sessionId,
-            attemptPlan = attemptPlan,
+            attemptPlan = if (singleSubmission) attemptPlan.take(1) else attemptPlan,
             operationName = operationName,
             delayProvider = delayProvider,
             onKeySelected = { lease ->
@@ -111,11 +112,11 @@ object GeminiInteractionsTransport {
             },
             onAttemptStarted = { onAttemptStarted(); beforePost() },
             retryJitterMs = { kotlin.random.Random.nextLong(0L, 501L) },
-            canRetry = postBudget::hasAvailable,
+            canRetry = { !singleSubmission && postBudget.hasAvailable() },
             failureClassifier = ::classifyInteractionFailure,
         ) { secret ->
             executeInteractionAttempt(
-                allowFallbackGeneration = allowFallbackGeneration,
+                allowFallbackGeneration = allowFallbackGeneration && !singleSubmission,
                 stream = { onCreated ->
                     try {
                         streamSingleAttempt(
@@ -124,6 +125,7 @@ object GeminiInteractionsTransport {
                             onTextUpdate = onTextUpdate,
                             onInteractionCreated = onCreated,
                             telemetryPhase = telemetryPhase,
+                            singleSubmission = singleSubmission,
                         ).copy(keyId = selectedKeyId)
                     } catch (error: Exception) {
                         postBudget.recordFailure(error, selectedKeyId)
@@ -134,7 +136,9 @@ object GeminiInteractionsTransport {
                     val startedAt = System.currentTimeMillis()
                     val recovered = try {
                         if (streamingRequest.store == true) retrieveInteractionResult {
-                            GeminiRestTransport.conversationService.getInteraction(id, secret)
+                            val service = if (singleSubmission) GeminiRestTransport.singleConversationService
+                                else GeminiRestTransport.conversationService
+                            service.getInteraction(id, secret)
                         }?.copy(keyId = selectedKeyId) else null
                     } catch (error: Exception) {
                         postBudget.recordFailure(error, selectedKeyId)
@@ -175,6 +179,7 @@ object GeminiInteractionsTransport {
         onTextUpdate: suspend (String) -> Unit = {},
         onInteractionCreated: (String) -> Unit = {},
         telemetryPhase: String = "answer_stream",
+        singleSubmission: Boolean = false,
     ): StreamedInteraction {
         val body = json.encodeToString(request)
             .toRequestBody("application/json; charset=utf-8".toMediaType())
@@ -197,7 +202,7 @@ object GeminiInteractionsTransport {
         var lastDeliveryNanos = 0L
 
         try {
-            streamFrames(httpRequest).withInteractionEventTimeout().firstOrNull { data ->
+            streamFrames(httpRequest, singleSubmission).withInteractionEventTimeout().firstOrNull { data ->
                 val progress = try {
                     accumulator.accept(data)
                 } catch (error: SerializationException) {
@@ -246,6 +251,10 @@ object GeminiInteractionsTransport {
             streamFailure = error
             throw error
         } finally {
+            if (singleSubmission && streamFailure != null && accumulator.outputText.length > lastDeliveredText.length) {
+                // 断流时节流缓冲中的末尾内容也属于已收到的回复。
+                withContext(NonCancellable) { runCatching { onTextUpdate(accumulator.outputText) } }
+            }
             exchange.id?.let { id ->
                 TelemetryRepository.update(id) { event ->
                     event.copy(model = request.model, hasThoughtStep = accumulator.hasThoughtStep,
@@ -271,10 +280,12 @@ object GeminiInteractionsTransport {
 
     private fun streamFrames(
         request: Request,
+        singleSubmission: Boolean,
     ): Flow<String> = callbackFlow {
         var capturedId: String? = null
         val capturedGeneration = TelemetryRepository.currentGeneration()
-        val call = GeminiRestTransport.conversationClient.newCall(request)
+        val client = if (singleSubmission) GeminiRestTransport.singleConversationClient else GeminiRestTransport.conversationClient
+        val call = client.newCall(request)
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, error: IOException) {
                 close(

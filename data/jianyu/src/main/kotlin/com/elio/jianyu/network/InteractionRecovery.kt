@@ -185,30 +185,7 @@ internal suspend fun executeInteractionAttempt(
     }
 }
 
-/** 附加续写的失败不能撤销主回答；withTimeoutOrNull 只吸收自己的期限，父任务取消仍传播。 */
-internal suspend fun completeInteractionWithContinuation(
-    response: StreamedInteraction,
-    timeoutMs: Long = 15_000L,
-    continueRequest: suspend () -> StreamedInteraction?,
-): StreamedInteraction {
-    if (response.status != "incomplete") return response
-    val startedAt = System.currentTimeMillis()
-    val continuation = withTimeoutOrNull(timeoutMs) {
-        try {
-            continueRequest()
-        } catch (error: CancellationException) {
-            throw error
-        } catch (_: Exception) {
-            null
-        }
-    }
-    val text = response.outputText + continuation?.outputText.orEmpty() +
-        if (continuation?.status == "completed") "" else "\n\n> 续写未完成，已保留生成内容。"
-    recordConversationPhase("continuation", System.currentTimeMillis() - startedAt, continuation?.status == "completed", continuation?.usage)
-    return (continuation ?: response).copy(outputText = text)
-}
-
-/** 这里只记录阶段与稳定分类，不记录压缩输入、摘要或服务端原始错误正文。 */
+/** 这里只记录阶段与稳定分类，不记录请求或服务端原始错误正文。 */
 internal fun recordConversationPhase(
     phase: String,
     durationMs: Long,

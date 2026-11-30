@@ -31,6 +31,9 @@ import com.elio.jianyu.runtime.RuntimeLeaseRegistry
 import com.elio.jianyu.skill.catalog.OfficialSkillCatalogRuntimeResult
 import com.elio.jianyu.skill.catalog.createOfficialSkillCatalogRuntime
 import com.elio.jianyu.skill.knowledge.SkillKnowledgeAssetRepository
+import com.elio.jianyu.skill.knowledge.AndroidSkillKnowledgeAssetReader
+import com.elio.jianyu.skill.knowledge.ConversationSkillKnowledge
+import com.elio.jianyu.skill.knowledge.LocalSkillQueryEmbedder
 import com.elio.jianyu.skill.knowledge.SkillKnowledgeQueryEmbedder
 import com.elio.jianyu.skill.knowledge.SkillKnowledgeRepository
 import com.elio.jianyu.skill.knowledge.SkillKnowledgeRetrievalGateway
@@ -58,6 +61,7 @@ data class JianyuAppRuntime(
     val collaborationCoordinator: IssueCollaborationCoordinator?,
     val skillKnowledgeRepository: SkillKnowledgeRepository,
     val skillKnowledgeRetriever: SkillKnowledgeRetrievalGateway,
+    internal val conversationSkillKnowledge: ConversationSkillKnowledge,
     val stageResultService: StageResultService,
     val audioRuntime: JianyuAudioRuntime,
     val lifecycleRuntime: JianyuLifecycleRuntime,
@@ -70,6 +74,12 @@ data class JianyuAppRuntime(
  * 普通调用方应使用 [withRuntime] 或 UI 租约；闭库维护只能使用 [withDatabaseClosed]。
  */
 internal object JianyuAppRuntimeProvider {
+    private var localSkillEmbedder: LocalSkillQueryEmbedder? = null
+
+    @Synchronized
+    private fun skillEmbedder(assets: AndroidSkillKnowledgeAssetReader): LocalSkillQueryEmbedder =
+        localSkillEmbedder ?: LocalSkillQueryEmbedder(assets).also { localSkillEmbedder = it }
+
     private const val DATABASE_NAME = "jianyu_roundtable_database"
 
     private val databaseScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -512,21 +522,19 @@ internal object JianyuAppRuntimeProvider {
                     database = database,
                 )
             }
-            val skillKnowledgeRepository = SkillKnowledgeAssetRepository(context)
+            val skillAssets = AndroidSkillKnowledgeAssetReader(context)
+            val skillKnowledgeRepository = SkillKnowledgeAssetRepository(skillAssets)
+            val cloudEmbedder = SkillKnowledgeQueryEmbedder { sessionId, input, onAttemptStarted ->
+                GeminiEmbeddingTransport.embedQuery(context, sessionId, input, onAttemptStarted)
+            }
             val skillKnowledgeRetriever = SkillKnowledgeRetriever(
                 repository = skillKnowledgeRepository,
-                embedder = SkillKnowledgeQueryEmbedder {
-                        sessionId,
-                        currentUserInput,
-                        onAttemptStarted,
-                    ->
-                    GeminiEmbeddingTransport.embedQuery(
-                        context = context,
-                        sessionId = sessionId,
-                        query = currentUserInput,
-                        onAttemptStarted = onAttemptStarted,
-                    )
-                },
+                embedder = cloudEmbedder,
+            )
+            val conversationSkillKnowledge = ConversationSkillKnowledge(
+                cloudRepository = skillKnowledgeRepository, cloudEmbedder = cloudEmbedder,
+                localRepository = SkillKnowledgeAssetRepository(skillAssets, localIndex = true),
+                localEmbedder = skillEmbedder(skillAssets),
             )
             var collaborationCoordinator: IssueCollaborationCoordinator? = null
             val executionCoordinator = when (catalogRuntimeResult) {
@@ -594,6 +602,7 @@ internal object JianyuAppRuntimeProvider {
                 collaborationCoordinator = collaborationCoordinator,
                 skillKnowledgeRepository = skillKnowledgeRepository,
                 skillKnowledgeRetriever = skillKnowledgeRetriever,
+                conversationSkillKnowledge = conversationSkillKnowledge,
                 stageResultService = StageResultService(repository),
                 audioRuntime = audioRuntime,
                 lifecycleRuntime = lifecycleRuntime,

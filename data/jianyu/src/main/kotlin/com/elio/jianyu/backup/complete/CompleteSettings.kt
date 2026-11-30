@@ -92,7 +92,7 @@ internal object CompleteSettings {
 
     // 与各设置读取端保持一致，预览时拒绝类型错误，避免提交后才触发 ClassCastException。
     private fun expectedType(name: String, key: String): String = when (name) {
-        "jianyu_app_preferences" -> if (key in setOf("theme_mode", "font_size_mode", "content_density_mode")) "string" else "boolean"
+        "jianyu_app_preferences" -> if (key in setOf("theme_mode", "font_size_mode", "content_density_mode", "skill_retrieval_mode")) "string" else "boolean"
         "roundtable_settings" -> if (key.startsWith("is_")) "boolean" else "string"
         "conversation_session_preferences" -> if (key == "archived_session_ids") "strings" else "string"
         "official_skill_catalog_preferences_v1" -> if (key == "favorite_official_skill_ids") "strings" else "string"
@@ -107,7 +107,7 @@ internal object CompleteSettings {
     }
 
     private fun allowed(name: String, key: String): Boolean = when (name) {
-        "jianyu_app_preferences" -> key in setOf("theme_mode", "font_size_mode", "content_density_mode", "reduced_motion", "high_contrast_text", "show_message_timestamps", "confirm_sensitive_context")
+        "jianyu_app_preferences" -> key in setOf("theme_mode", "font_size_mode", "content_density_mode", "reduced_motion", "high_contrast_text", "show_message_timestamps", "confirm_sensitive_context", "skill_retrieval_mode")
         "roundtable_settings" -> key in setOf("is_auto_next_enabled", "is_semantic_routing_enabled", "search_mode", "thinking_intensity")
         "conversation_session_preferences" -> key == "archived_session_ids" || key.matches(Regex("session_[0-9]+_participant_ids"))
         "dialog_reading_state" -> key.matches(Regex("session_[0-9]+_(roles|page_.+|read|expanded|offset_.+|progress_.+|scroll_key|scroll_offset|scroll_progress)"))

@@ -76,6 +76,7 @@ data class DeepSeekChatCompletionResponse(
 @Serializable
 data class DeepSeekChoice(
     val message: DeepSeekResponseMessage? = null,
+    @SerialName("finish_reason") val finishReason: String? = null,
 )
 
 @Serializable
@@ -136,10 +137,13 @@ object DeepSeekTransport {
         })
         .build()
 
-    private val service: DeepSeekApiService by lazy {
+    private val service: DeepSeekApiService by lazy { createService(httpClient) }
+    private val singleService: DeepSeekApiService by lazy { createService(httpClient.singleSubmissionClient()) }
+
+    private fun createService(client: OkHttpClient): DeepSeekApiService =
         Retrofit.Builder()
             .baseUrl(BASE_URL)
-            .client(httpClient)
+            .client(client)
             .addConverterFactory(
                 Json {
                     ignoreUnknownKeys = true
@@ -148,7 +152,6 @@ object DeepSeekTransport {
             )
             .build()
             .create(DeepSeekApiService::class.java)
-    }
 
     suspend fun validateKey(apiKey: String): ApiKeyValidationResult = try {
         val response = service.listModels(bearer(apiKey))
@@ -178,6 +181,7 @@ object DeepSeekTransport {
         tracker: RequestBudgetTracker,
         onAttemptStarted: suspend () -> Unit = {},
         onTextUpdate: suspend (String) -> Unit = {},
+        singleSubmission: Boolean = false,
     ): DeepSeekChatCompletionResponse {
         require(model.provider == AiProvider.DEEPSEEK) { "DeepSeek transport 只能使用 DeepSeek 模型" }
         val messages = buildList {
@@ -187,14 +191,16 @@ object DeepSeekTransport {
         val thinkingConfiguration = deepSeekThinkingConfiguration(thinkingLevel)
         val response = AiManager.requests(context, AiProvider.DEEPSEEK).execute(
             sessionId = sessionId,
-            attemptPlan = attemptPlan,
+            attemptPlan = if (singleSubmission) attemptPlan.take(1) else attemptPlan,
             operationName = operationName,
+            canRetry = { !singleSubmission },
             onAttemptStarted = {
                 tracker.tryConsumeRequired()
                 onAttemptStarted()
             },
         ) { secret ->
-            val httpResponse = service.createChatCompletion(
+            val transport = if (singleSubmission) singleService else service
+            val httpResponse = transport.createChatCompletion(
                 authorization = bearer(secret),
                 request = DeepSeekChatCompletionRequest(
                     model = model.modelId,
