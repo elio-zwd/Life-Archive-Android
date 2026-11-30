@@ -50,6 +50,7 @@ internal fun DualBusinessHost(
     var size by remember { mutableStateOf(IntSize.Zero) }
     var buttonSize by remember { mutableStateOf(IntSize.Zero) }
     var enteredJianyu by remember { mutableStateOf(false) }
+    var enteredLife by remember { mutableStateOf(false) }
     val density = LocalDensity.current
     val direction = LocalLayoutDirection.current
     val safe = WindowInsets.safeDrawing
@@ -69,6 +70,7 @@ internal fun DualBusinessHost(
         }
     }
     if (selected == Business.JIANYU) SideEffect { enteredJianyu = true }
+    if (selected == Business.LIFE) SideEffect { enteredLife = true }
     if (selected == Business.PET) SideEffect { enteredPet = true }
     val ready = jianyu as? JianyuHostState.Ready
     var lastEpoch by rememberSaveable { mutableStateOf<String?>(null) }
@@ -81,7 +83,7 @@ internal fun DualBusinessHost(
     BackHandler(selected == Business.JIANYU && ready == null) { model.select(Business.LIFE) }
 
     Box(Modifier.fillMaxSize().clipToBounds().onSizeChanged { size = it }) {
-        holder.SaveableStateProvider("life") {
+        if (enteredLife || selected == Business.LIFE) holder.SaveableStateProvider("life") {
             RetainedBusinessPane(selected == Business.LIFE) {
                 lifeContent({ lifeSwitchAllowed = it }, { lifeBar = it })
             }
@@ -110,8 +112,8 @@ internal fun DualBusinessHost(
                 }
             }
         }
-        val bar = when (selected) { Business.LIFE -> lifeBar; Business.JIANYU -> jianyuBar; Business.PET -> petBar }
-        val allowed = when (selected) { Business.LIFE -> lifeSwitchAllowed; Business.JIANYU -> ready != null && jianyuSwitchAllowed; Business.PET -> true }
+        val bar = when (selected) { Business.LIFE -> lifeBar; Business.JIANYU -> if (ready == null) with(density) { 64.dp.roundToPx() } else jianyuBar; Business.PET -> petBar.coerceAtLeast(with(density) { 64.dp.roundToPx() }) }
+        val allowed = when (selected) { Business.LIFE -> lifeSwitchAllowed; Business.JIANYU -> ready == null || jianyuSwitchAllowed; Business.PET -> true }
         if (enteredPet && petVisible && selected != Business.PET && allowed && windowFocused) {
             Box(Modifier.align(androidx.compose.ui.Alignment.BottomEnd).padding(bottom = with(density) { bar.toDp() } + 80.dp, end = 16.dp)) { inAppCompanion { petVisible = it } }
         }

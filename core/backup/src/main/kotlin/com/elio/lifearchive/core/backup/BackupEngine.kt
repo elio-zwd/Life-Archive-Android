@@ -4,10 +4,13 @@ import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -35,10 +38,18 @@ class BackupEngine(
     private val root: File,
     private val gate: StorageGate,
     participants: List<BackupParticipant>,
+    private val onRestoreStarted: () -> Unit = {},
+    private val onRestoreSettled: (Boolean) -> Unit = {},
 ) {
     private val participants = participants.sortedBy { it.id }
     private val json = Json
     private val transaction = File(root, "transaction.json")
+    @Volatile private var recoveryPending = transaction.exists()
+    private val replacements = AtomicInteger()
+    /** 含已请求但尚在等待门锁的替换，供跨域能力及时报告暂不可用。 */
+    val isRestoring: Boolean get() = replacements.get() > 0
+    /** 包括中断日志和恢复失败；跨域调用不能主动接管未完成的恢复。 */
+    val needsRecovery: Boolean get() = recoveryPending
     internal var fault: (String) -> Unit = {}
 
     @Serializable private data class Manifest(val format: Int = 1, val participants: List<String>)
@@ -48,7 +59,22 @@ class BackupEngine(
         require(this.participants.isNotEmpty())
         require(this.participants.map { it.id }.distinct().size == this.participants.size)
         require(this.participants.all { it.id.matches(Regex("[a-z][a-z0-9-]*")) })
-        gate.installRecovery { recoverLocked() }
+        gate.installRecovery {
+            if (transaction.exists()) {
+                beginReplacement()
+                var settled = false
+                try { recoverLocked(); settled = true } finally { endReplacement(settled) }
+            }
+        }
+    }
+
+    // 派生显示提示不能影响权威恢复；未完成时保持失效，原设置再次确认后可重建。
+    private fun beginReplacement() {
+        if (replacements.incrementAndGet() == 1) runCatching { onRestoreStarted() }
+    }
+
+    private fun endReplacement(settled: Boolean) {
+        if (replacements.decrementAndGet() == 0) runCatching { onRestoreSettled(settled) }
     }
 
     suspend fun initialize() = gate.access { Unit }
@@ -109,33 +135,42 @@ class BackupEngine(
     suspend fun discard(prepared: PreparedRestore) = gate.access { staged(prepared.token).deleteRecursively(); Unit }
 
     /** 仅在 UI 已明确确认替换后调用；token 不接受任意外部路径。 */
-    suspend fun commit(prepared: PreparedRestore): RestoreResult = gate.access {
-        val source = staged(prepared.token)
-        validate(source)
-        val rollback = File(root, "rollback")
-        if (rollback.exists()) check(rollback.deleteRecursively())
-        snapshot(rollback)
-        atomicWrite(transaction, json.encodeToString(Transaction(prepared.token)).toByteArray())
-        gate.requireRecovery()
-        var committed = false
+    suspend fun commit(prepared: PreparedRestore): RestoreResult = withContext(Dispatchers.IO) {
+        beginReplacement()
+        var settled = false
         try {
-            participants.forEach { if (File(source, it.id).isDirectory) it.restore(File(source, it.id)) else it.restoreMissing() }
-            atomicWrite(transaction, json.encodeToString(Transaction(prepared.token, true)).toByteArray())
-            committed = true
-            fault("committed")
-            recoverLocked()
-            RestoreResult.Committed()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            try {
-                recoverLocked()
-                if (committed) RestoreResult.Committed() else RestoreResult.RolledBack(e.message ?: "恢复失败，已回滚")
-            } catch (rollbackError: Exception) {
-                if (committed) RestoreResult.Committed(cleanupPending = true)
-                else RestoreResult.RecoveryRequired(rollbackError.message ?: "恢复未完成")
+            val result = gate.access {
+                val source = staged(prepared.token)
+                validate(source)
+                val rollback = File(root, "rollback")
+                if (rollback.exists()) check(rollback.deleteRecursively())
+                snapshot(rollback)
+                atomicWrite(transaction, json.encodeToString(Transaction(prepared.token)).toByteArray())
+                recoveryPending = true
+                gate.requireRecovery()
+                var committed = false
+                try {
+                    participants.forEach { if (File(source, it.id).isDirectory) it.restore(File(source, it.id)) else it.restoreMissing() }
+                    atomicWrite(transaction, json.encodeToString(Transaction(prepared.token, true)).toByteArray())
+                    committed = true
+                    fault("committed")
+                    recoverLocked()
+                    RestoreResult.Committed()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    try {
+                        recoverLocked()
+                        if (committed) RestoreResult.Committed() else RestoreResult.RolledBack(e.message ?: "恢复失败，已回滚")
+                    } catch (rollbackError: Exception) {
+                        if (committed) RestoreResult.Committed(cleanupPending = true)
+                        else RestoreResult.RecoveryRequired(rollbackError.message ?: "恢复未完成")
+                    }
+                }
             }
-        }
+            settled = result !is RestoreResult.RecoveryRequired
+            result
+        } finally { endReplacement(settled) }
     }
 
     private suspend fun snapshot(directory: File) {
@@ -161,7 +196,7 @@ class BackupEngine(
     }
 
     private suspend fun recoverLocked() {
-        if (!transaction.exists()) return
+        if (!transaction.exists()) { recoveryPending = false; return }
         val tx = json.decodeFromString<Transaction>(transaction.readText())
         val rollback = File(root, "rollback")
         if (!tx.committed) {
@@ -173,6 +208,7 @@ class BackupEngine(
         check(staged(tx.token).let { !it.exists() || it.deleteRecursively() })
         check(!rollback.exists() || rollback.deleteRecursively())
         check(transaction.delete())
+        recoveryPending = false
     }
 
     private fun staged(token: String): File {

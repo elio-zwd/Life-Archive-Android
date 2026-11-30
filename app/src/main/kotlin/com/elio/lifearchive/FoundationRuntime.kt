@@ -25,15 +25,28 @@ import javax.inject.Singleton
 /** 先装配恢复协调器，再向调用方公开存储，确保首次访问受恢复门锁保护。 */
 internal class FoundationRuntime(context: Context, root: File) : AutoCloseable {
     private val gate = StorageGate()
+    private val displayHint = DisplayPreferencesHint(context)
+    private val displayLock = Any()
+    private var confirmedPreferences: com.elio.lifearchive.core.preferences.UserPreferences? = null
     private val notesStore = NotesStorage.open(context, File(root, "notes"), gate)
-    private val preferencesStore = PreferencesStore(File(root, "settings.preferences_pb"), gate)
+    private val preferencesStore: PreferencesStore = PreferencesStore(File(root, "settings.preferences_pb"), gate, ::confirmPreferences)
     val sync = SyncRuntime(File(root, "sync"), gate, notesStore.sync)
-    val backup = BackupEngine(File(root, "backup-work"), gate, listOf(notesStore.backupParticipant, preferencesStore.backupParticipant, notesStore.syncTrashBackupParticipant, sync.backupParticipant))
+    val backup: BackupEngine = BackupEngine(File(root, "backup-work"), gate,
+        listOf(notesStore.backupParticipant, preferencesStore.backupParticipant, notesStore.syncTrashBackupParticipant, sync.backupParticipant),
+        onRestoreStarted = { synchronized(displayLock) { displayHint.invalidate() } },
+        onRestoreSettled = ::settleDisplayHint)
     val notes: NotesRepository = notesStore.repository
     val library: LibraryRepository = notesStore.library
     val remote: RemoteCacheRepository = RemoteCacheStore(File(context.cacheDir, "remote-resources"))
     val readerCache: ReaderCacheRepository = ReaderCacheStore(File(context.cacheDir, "reader-results"))
     val preferences: PreferencesRepository = preferencesStore.repository
+    private fun confirmPreferences(value: com.elio.lifearchive.core.preferences.UserPreferences): Unit = synchronized(displayLock) {
+        confirmedPreferences = value
+        if (!backup.isRestoring) displayHint.record(value)
+    }
+    private fun settleDisplayHint(settled: Boolean): Unit = synchronized(displayLock) {
+        if (settled && !backup.isRestoring) confirmedPreferences?.let(displayHint::record)
+    }
     override fun close() { notesStore.close(); preferencesStore.close() }
     suspend fun closeAndJoin() { notesStore.close(); preferencesStore.closeAndJoin() }
 }

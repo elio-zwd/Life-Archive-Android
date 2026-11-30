@@ -24,6 +24,19 @@ import org.robolectric.annotation.Config
 class PreferencesStoreTest {
     @get:Rule val temp = TemporaryFolder()
 
+    @Test fun failedDerivedDisplayNotificationDoesNotFailCommittedSettingsOrRestore() = runBlocking {
+        val store = PreferencesStore(File(temp.newFolder(), "settings.preferences_pb"), StorageGate()) { error("合成派生显示提示失败") }
+        try {
+            store.repository.setDocumentTheme(DocumentTheme.WARM)
+            assertEquals(DocumentTheme.WARM, store.repository.preferences.first().documentTheme)
+            val directory = temp.newFolder()
+            store.backupParticipant.snapshot(directory)
+            store.repository.setDocumentTheme(DocumentTheme.GRAPHITE)
+            store.backupParticipant.restore(directory)
+            assertEquals(DocumentTheme.WARM, store.repository.preferences.first().documentTheme)
+        } finally { store.closeAndJoin() }
+    }
+
     @Test fun defaultsAndPersistence() = runBlocking {
         val file = File(temp.newFolder(), "settings.preferences_pb")
         val first = PreferencesStore(file, StorageGate())

@@ -6,10 +6,14 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.height
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.dp
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.LaunchedEffect
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.elio.lifearchive.core.designsystem.DocumentPageTheme
@@ -17,12 +21,6 @@ import com.elio.lifearchive.core.designsystem.DocumentPalette
 import com.elio.lifearchive.core.preferences.DocumentTheme
 import com.elio.lifearchive.core.preferences.resolvedDocumentTheme
 import com.elio.lifearchive.core.preferences.ThemeMode
-import com.elio.lifearchive.core.preferences.PreferencesRepository
-import com.elio.lifearchive.domain.notes.NotesRepository
-import com.elio.lifearchive.domain.notes.LibraryRepository
-import com.elio.lifearchive.domain.notes.RemoteCacheRepository
-import com.elio.lifearchive.domain.notes.ReaderCacheRepository
-import com.elio.lifearchive.core.backup.BackupEngine
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
 
@@ -30,13 +28,7 @@ import javax.inject.Inject
 class MainActivity : ComponentActivity() {
     @Inject internal lateinit var switchPositions: SwitchPositionStore
     @Inject internal lateinit var variant: VariantRuntime
-    @Inject internal lateinit var notes: NotesRepository
-    @Inject internal lateinit var preferences: PreferencesRepository
-    @Inject internal lateinit var library: LibraryRepository
-    @Inject internal lateinit var remote: RemoteCacheRepository
-    @Inject internal lateinit var readerCache: ReaderCacheRepository
-    @Inject internal lateinit var backup: BackupEngine
-    @Inject internal lateinit var sync: com.elio.lifearchive.domain.sync.SyncRepository
+    @Inject internal lateinit var life: LifeRuntimeAccess
     @Inject internal lateinit var companionProvider: javax.inject.Provider<com.elio.lifearchive.domain.pet.CompanionRepository>
     private val overlayPermission = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()) {
         if (android.provider.Settings.canDrawOverlays(this)) requestCompanionOverlay()
@@ -82,12 +74,15 @@ class MainActivity : ComponentActivity() {
             businessHost.openCompanionChat()
             intent.removeExtra("open-companion")
         }
+        businessHost.activateSelectedBusiness()
         setContent {
             val state by model.state.collectAsStateWithLifecycle()
+            val selected by businessHost.selected.collectAsStateWithLifecycle()
+            LaunchedEffect(selected) { if (selected == Business.LIFE) model.ensureLife() }
             val lifeNote by businessHost.lifeNote.collectAsStateWithLifecycle()
             val companionChatRequest by businessHost.companionChatRequest.collectAsStateWithLifecycle()
             val companionSettingsRequest by businessHost.companionSettingsRequest.collectAsStateWithLifecycle()
-            val knowledge = remember { LifeKnowledgeAdapter(library, notes, businessHost::openLifeNote) }
+            val knowledge = remember { LazyLifeKnowledge(life, businessHost::openLifeNote) }
             val dark = when (state.preferences.theme) {
                 ThemeMode.SYSTEM -> isSystemInDarkTheme()
                 ThemeMode.DARK -> true
@@ -121,12 +116,23 @@ class MainActivity : ComponentActivity() {
                         onLife = { businessHost.select(Business.LIFE) }, openChatRequest = companionChatRequest, openSettingsRequest = companionSettingsRequest)
                 }, inAppCompanion = { visible -> InAppCompanion(companionProvider, visible, businessHost::openCompanionChat) }) { onSwitcher, onBottomBar ->
                 when {
-                    state.error != null -> Scaffold { Text("初始化失败：${state.error}", modifier = androidx.compose.ui.Modifier.padding(it)) }
-                    !state.ready -> Scaffold { Text("正在恢复本地状态…", modifier = androidx.compose.ui.Modifier.padding(it)) }
-                    else -> ArchiveApp(notes, preferences, state.preferences, variant.debugControls, library, remote, backup, readerCache, sync,
+                    !state.ready -> {
+                        // 加载和失败时也沿用域切换按钮，不让 Life 故障阻塞另外两个域。
+                        androidx.compose.runtime.SideEffect { onSwitcher(true) }
+                        Scaffold(bottomBar = {
+                            androidx.compose.foundation.layout.Box(androidx.compose.ui.Modifier
+                                .onSizeChanged { onBottomBar(it.height) }.height(64.dp))
+                        }) { padding ->
+                            androidx.compose.foundation.layout.Column(androidx.compose.ui.Modifier.padding(padding).padding(24.dp)) {
+                                Text(state.error?.let { "初始化失败：$it" } ?: "正在恢复本地状态…")
+                                if (state.error != null) androidx.compose.material3.TextButton(onClick = { model.ensureLife(retry = true) }) { Text("重试") }
+                            }
+                        }
+                    }
+                    else -> with(requireNotNull(state.runtime)) { ArchiveApp(notes, preferences, state.preferences, variant.debugControls, library, remote, backup, readerCache, sync,
                         onSwitcherAvailabilityChanged = onSwitcher, onBottomBarMeasured = onBottomBar,
                         lifeNoteRequest = lifeNote, onLifeNoteOpened = businessHost::consumeLifeNote,
-                        prepareJianyuReference = knowledge::prepareReading, onAskJianyu = businessHost::askFromLife)
+                        prepareJianyuReference = knowledge::prepareReading, onAskJianyu = businessHost::askFromLife) }
                 }
               }
             }

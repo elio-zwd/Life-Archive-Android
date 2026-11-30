@@ -1,6 +1,7 @@
 package com.elio.lifearchive.core.preferences
 
 import androidx.datastore.preferences.core.MutablePreferences
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
@@ -58,7 +59,11 @@ interface PreferencesRepository {
 }
 
 /** 每个文件只允许一个存活实例；关闭实例后须等待 scope 完成再重新打开同一文件。 */
-class PreferencesStore(file: File, private val gate: StorageGate) : AutoCloseable {
+class PreferencesStore(
+    file: File,
+    private val gate: StorageGate,
+    private val onPreferencesConfirmed: (UserPreferences) -> Unit = {},
+) : AutoCloseable {
     private val job = SupervisorJob()
     private val scope = CoroutineScope(job + Dispatchers.IO)
     private val store = PreferenceDataStoreFactory.create(scope = scope) { file }
@@ -69,13 +74,14 @@ class PreferencesStore(file: File, private val gate: StorageGate) : AutoCloseabl
     private val videoPromptsKey = stringPreferencesKey("video_prompts")
     // 旧备份的未选择状态必须跨恢复与后续写入保留。
     private val unselectedDocumentTheme = "__FOLLOW_GLOBAL__"
-    private val values = store.data.map { prefs ->
+    private val values = store.data.map(::decode)
+    private fun decode(prefs: Preferences): UserPreferences {
         val documentTheme = when (val stored = prefs[documentThemeKey]) {
             null -> if (prefs.asMap().isEmpty()) DocumentTheme.BLUE else null
             unselectedDocumentTheme -> null
             else -> DocumentTheme.valueOf(stored)
         }
-        UserPreferences(
+        return UserPreferences(
             prefs[themeKey]?.let(ThemeMode::valueOf) ?: ThemeMode.SYSTEM,
             prefs[fontKey] ?: 1f,
             prefs[remoteKey]?.let(RemoteLoading::valueOf) ?: RemoteLoading.MANUAL,
@@ -88,26 +94,35 @@ class PreferencesStore(file: File, private val gate: StorageGate) : AutoCloseabl
         if (asMap().isEmpty()) this[documentThemeKey] = DocumentTheme.BLUE.name
     }
 
+    private fun confirm(value: UserPreferences) {
+        // 外部派生显示信息失败时，权威设置和恢复结果仍以 DataStore 提交为准。
+        runCatching { onPreferencesConfirmed(value) }
+    }
+
+    private fun confirmCommitted(value: Preferences) {
+        runCatching { confirm(decode(value)) }
+    }
+
     val repository: PreferencesRepository = object : PreferencesRepository {
         override val preferences: Flow<UserPreferences> = flow {
             gate.access { Unit }
-            emitAll(values.map { gate.access { values.first() } })
+            emitAll(values.map { gate.access { values.first().also(::confirm) } })
         }
         override suspend fun setTheme(theme: ThemeMode) = gate.access {
-            store.edit { it.rememberNewDocumentDefault(); it[themeKey] = theme.name }
+            store.edit { it.rememberNewDocumentDefault(); it[themeKey] = theme.name }.also(::confirmCommitted)
             Unit
         }
         override suspend fun setFontScale(scale: Float) = gate.access {
             UserPreferences(fontScale = scale)
-            store.edit { it.rememberNewDocumentDefault(); it[fontKey] = scale }
+            store.edit { it.rememberNewDocumentDefault(); it[fontKey] = scale }.also(::confirmCommitted)
             Unit
         }
         override suspend fun setRemoteLoading(mode: RemoteLoading) = gate.access {
-            store.edit { it.rememberNewDocumentDefault(); it[remoteKey] = mode.name }
+            store.edit { it.rememberNewDocumentDefault(); it[remoteKey] = mode.name }.also(::confirmCommitted)
             Unit
         }
         override suspend fun setDocumentTheme(theme: DocumentTheme) = gate.access {
-            store.edit { it[documentThemeKey] = theme.name }
+            store.edit { it[documentThemeKey] = theme.name }.also(::confirmCommitted)
             Unit
         }
         override suspend fun setVideoPrompt(type: VideoPromptType, text: String?) = gate.access {
@@ -117,7 +132,7 @@ class PreferencesStore(file: File, private val gate: StorageGate) : AutoCloseabl
                 if (text == null) prompts.remove(type) else prompts[type] = text
                 it.rememberNewDocumentDefault()
                 if (prompts.isEmpty()) it.remove(videoPromptsKey) else it[videoPromptsKey] = Json.encodeToString(prompts)
-            }
+            }.also(::confirmCommitted)
             Unit
         }
     }
@@ -147,6 +162,7 @@ class PreferencesStore(file: File, private val gate: StorageGate) : AutoCloseabl
                 it[documentThemeKey] = value.documentTheme?.name ?: unselectedDocumentTheme
                 if (value.videoPrompts.isNotEmpty()) it[videoPromptsKey] = Json.encodeToString(value.videoPrompts)
             }
+            confirm(value)
         }
     }
 

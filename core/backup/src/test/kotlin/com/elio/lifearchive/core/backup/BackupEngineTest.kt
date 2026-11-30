@@ -6,13 +6,45 @@ import java.io.File
 import java.io.IOException
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.*
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
 class BackupEngineTest {
+    @Test fun queuedRestoreIsObservableAndCancellationClearsItsActivity() = runBlocking {
+        val gate = StorageGate()
+        val events = mutableListOf<String>()
+        val engine = BackupEngine(temp.newFolder(), gate, listOf(Participant("notes", "备份")),
+            onRestoreStarted = { events += "start" }, onRestoreSettled = { events += "settled:$it" })
+        val bytes = ByteArrayOutputStream().also { engine.export(it) }.toByteArray()
+        val prepared = engine.prepare(bytes.inputStream())
+        events.clear()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val holder = async { gate.access { entered.complete(Unit); release.await() } }
+        entered.await()
+        val restore = async { engine.commit(prepared) }
+        withTimeout(10_000) { while (!engine.isRestoring) yield() }
+        assertTrue(engine.isRestoring)
+        restore.cancelAndJoin()
+        assertFalse(engine.isRestoring)
+        assertEquals(listOf("start", "settled:false"), events)
+        release.complete(Unit)
+        holder.await()
+    }
+
+    @Test fun derivedDisplayCallbackFailuresDoNotChangeRestoreResults() = runBlocking {
+        val participant = Participant("notes", "备份")
+        val engine = BackupEngine(temp.newFolder(), StorageGate(), listOf(participant),
+            onRestoreStarted = { error("合成提示写入失败") }, onRestoreSettled = { error("合成提示写入失败") })
+        val bytes = ByteArrayOutputStream().also { engine.export(it) }.toByteArray()
+        participant.value = "变更"
+        assertTrue(engine.commit(engine.prepare(bytes.inputStream())) is RestoreResult.Committed)
+        assertEquals("备份", participant.value)
+        assertFalse(engine.isRestoring)
+    }
     @Test fun failureAfterCommitReportsTheCommittedStateInsteadOfOfferingADuplicateRestore() = runBlocking {
         val participant = Participant("notes", "备份")
         val engine = BackupEngine(temp.newFolder(), StorageGate(), listOf(participant))
@@ -112,12 +144,14 @@ class BackupEngineTest {
         a.value = "current"
         a.fail = { throw IOException("持续写入失败") }
         assertTrue(engine.commit(engine.prepare(ByteArrayInputStream(bytes))) is RestoreResult.RecoveryRequired)
+        assertTrue(engine.needsRecovery)
         var accessed = false
         try { gate.access { accessed = true }; fail("恢复失败不应开放") } catch (_: IOException) { }
         assertFalse(accessed)
         assertTrue(File(root, "transaction.json").exists())
         a.fail = null
         engine.initialize()
+        assertFalse(engine.needsRecovery)
         assertEquals("current", a.value)
     }
 }

@@ -18,6 +18,59 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class BusinessHostViewModelTest {
+    @Test fun explicitCompanionEntriesOverrideRestoredJianyuBeforeItsRuntimeIsRequested() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            for (settings in listOf(false, true)) {
+                val owner = ModelOwner(FakeRuntime(), SavedStateHandle(mapOf("host.selected-business" to "JIANYU")), activate = false)
+                try {
+                    if (settings) owner.model.openCompanionSettings() else owner.model.openCompanionChat()
+                    owner.model.activateSelectedBusiness(); runCurrent()
+                    assertEquals(Business.PET, owner.model.selected.value)
+                    assertEquals(JianyuHostState.Idle, owner.model.jianyu.value)
+                    assertEquals(0, owner.providerCalls)
+                } finally { owner.viewModelStore.clear(); runCurrent() }
+            }
+        } finally { Dispatchers.resetMain() }
+    }
+    @Test fun failedRuntimeConstructionDoesNotBlockOtherDomainsAndCanExplicitlyRetry() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val runtime = FakeRuntime().also { it.openGate.complete(Unit) }
+        val owner = ModelOwner(runtime)
+        try {
+            owner.failProvider = true
+            owner.model.select(Business.JIANYU); runCurrent()
+            assertEquals(JianyuHostState.Failed, owner.model.jianyu.value)
+            owner.model.select(Business.PET); runCurrent()
+            assertEquals(Business.PET, owner.model.selected.value)
+            owner.failProvider = false
+            owner.model.select(Business.JIANYU); runCurrent()
+            assertEquals(1, owner.providerCalls)
+            owner.model.retryJianyu(); runCurrent()
+            assertTrue(owner.model.jianyu.value is JianyuHostState.Ready)
+            assertEquals(2, owner.providerCalls)
+        } finally { owner.viewModelStore.clear(); runCurrent(); Dispatchers.resetMain() }
+    }
+
+    @Test fun retryWaitsForTheOldMaintenanceLeaseToFinishReleasing() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val runtime = FakeRuntime().also { it.openGate.complete(Unit) }
+        val owner = ModelOwner(runtime)
+        try {
+            owner.model.select(Business.JIANYU); runCurrent()
+            val old = runtime.sessions.single()
+            old.releaseGate = CompletableDeferred()
+            runtime.availability.value = JianyuAvailability.Maintenance(1); runCurrent()
+            runtime.generation = 2
+            runtime.availability.value = JianyuAvailability.Ready(2)
+            owner.model.retryJianyu(); runCurrent()
+            assertEquals(1, runtime.sessions.size)
+            requireNotNull(old.releaseGate).complete(Unit); runCurrent()
+            assertEquals(1, old.releases)
+            assertEquals(2L, (owner.model.jianyu.value as JianyuHostState.Ready).session.generation)
+            assertEquals(2, runtime.sessions.size)
+        } finally { owner.viewModelStore.clear(); runCurrent(); Dispatchers.resetMain() }
+    }
     @Test fun openingCompanionChatIsAnExplicitRestorableRequestWithoutStartingJianyu() = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         val saved = SavedStateHandle()
@@ -136,14 +189,15 @@ class BusinessHostViewModelTest {
         } finally { owner.viewModelStore.clear(); runCurrent(); Dispatchers.resetMain() }
     }
 
-    private class ModelOwner(runtime: FakeRuntime, state: SavedStateHandle = SavedStateHandle()) : ViewModelStoreOwner {
+    private class ModelOwner(runtime: FakeRuntime, state: SavedStateHandle = SavedStateHandle(), activate: Boolean = true) : ViewModelStoreOwner {
         override val viewModelStore = ViewModelStore()
         var providerCalls = 0
+        var failProvider = false
         val model = ViewModelProvider(this, object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T =
-                BusinessHostViewModel(state, Provider { providerCalls++; runtime }) as T
-        })[BusinessHostViewModel::class.java]
+                BusinessHostViewModel(state, Provider { providerCalls++; check(!failProvider); runtime }) as T
+        })[BusinessHostViewModel::class.java].also { if (activate) it.activateSelectedBusiness() }
     }
 
     private class FakeRuntime : JianyuHostRuntime {
@@ -151,11 +205,12 @@ class BusinessHostViewModelTest {
         val openGate = CompletableDeferred<Unit>()
         var initializeCalls = 0
         var fail = false
+        var generation = 1L
         val sessions = mutableListOf<FakeSession>()
         override suspend fun initialize(retry: Boolean) {
             initializeCalls++
             openGate.await()
-            availability.value = if (fail) JianyuAvailability.Failed else JianyuAvailability.Ready(1)
+            availability.value = if (fail) JianyuAvailability.Failed else JianyuAvailability.Ready(generation)
         }
         override suspend fun openSession(generation: Long) = FakeSession(generation).also { sessions += it }
     }
@@ -167,7 +222,8 @@ class BusinessHostViewModelTest {
         override val tasks = object : JianyuSessionTasks { override fun register(job: Job) = Unit }
         var task: Job? = null
         var releases = 0
-        override suspend fun release() { releases++; task?.cancelAndJoin() }
+        var releaseGate: CompletableDeferred<Unit>? = null
+        override suspend fun release() { releases++; releaseGate?.await(); task?.cancelAndJoin() }
         override fun releaseAsync() { releases++; task?.cancel() }
     }
 }

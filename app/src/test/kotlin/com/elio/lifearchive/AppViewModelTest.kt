@@ -1,66 +1,85 @@
 package com.elio.lifearchive
 
+import android.app.Application
 import androidx.lifecycle.viewModelScope
-import com.elio.lifearchive.core.document.DocumentVersion
-import com.elio.lifearchive.core.document.LibraryPath
-import com.elio.lifearchive.core.document.RawDocument
-import com.elio.lifearchive.core.preferences.PreferencesRepository
+import androidx.test.core.app.ApplicationProvider
 import com.elio.lifearchive.core.preferences.ThemeMode
 import com.elio.lifearchive.core.preferences.UserPreferences
-import com.elio.lifearchive.domain.notes.*
-import java.io.InputStream
-import java.io.OutputStream
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.flowOf
+import java.io.File
+import javax.inject.Provider
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.*
 import org.junit.Assert.*
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
-@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [28], application = Application::class)
 class AppViewModelTest {
-    private class FakePreferences : PreferencesRepository {
-        override val preferences = MutableStateFlow(UserPreferences())
-        override suspend fun setTheme(theme: ThemeMode) { preferences.value = preferences.value.copy(theme = theme) }
-        override suspend fun setFontScale(scale: Float) { preferences.value = preferences.value.copy(fontScale = scale) }
-    }
+    @get:Rule val temp = TemporaryFolder()
 
-    private class FakeNotes(val initialization: NoteResult<Unit>) : NotesRepository {
-        override suspend fun initialize() = initialization
-        override fun observeNotes() = flowOf(emptyList<NoteSummary>())
-        override suspend fun create(path: String, document: RawDocument): NoteResult<NoteSnapshot> = error("本测试不调用")
-        override suspend fun read(id: NoteId): NoteResult<NoteSnapshot> = error("本测试不调用")
-        override suspend fun save(id: NoteId, expected: DocumentVersion, document: RawDocument, acknowledgedDraftRevision: Long?): NoteResult<NoteSnapshot> = error("本测试不调用")
-        override suspend fun readDraft(id: NoteId): NoteResult<Draft?> = error("本测试不调用")
-        override suspend fun writeDraft(draft: Draft): NoteResult<Unit> = error("本测试不调用")
-        override suspend fun readReadingOffset(id: NoteId): NoteResult<Int> = error("本测试不调用")
-        override suspend fun updateReadingOffset(id: NoteId, offset: Int): NoteResult<Unit> = error("本测试不调用")
-        override suspend fun rebuildIndex(): NoteResult<Unit> = error("本测试不调用")
-        override suspend fun importAttachment(path: String, input: InputStream): NoteResult<LibraryPath> = error("本测试不调用")
-        override suspend fun copyAttachment(path: LibraryPath, output: OutputStream): NoteResult<Unit> = error("本测试不调用")
-    }
-
-    @Test fun fakeRepositoriesDriveTheSameApplicationState() = runTest {
+    @Test fun constructingTheHostAndBridgeDoesNotConstructOrInitializeLife() = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
-        val preferences = FakePreferences()
-        val model = AppViewModel(preferences, FakeNotes(NoteResult.Success(Unit)))
+        var constructions = 0
+        val life = LifeRuntimeAccess(Provider { constructions++; error("不应打开 Life") }, hints())
+        val model = AppViewModel(life)
         try {
+            val bridge = LazyLifeKnowledge(life) {}
             runCurrent()
-            assertTrue(model.state.value.ready)
-            preferences.setTheme(ThemeMode.DARK)
-            runCurrent()
-            assertEquals(ThemeMode.DARK, model.state.value.preferences.theme)
-        } finally { model.viewModelScope.cancel(); Dispatchers.resetMain() }
-    }
-
-    @Test fun failedRecoveryDoesNotReportReady() = runTest {
-        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
-        val model = AppViewModel(FakePreferences(), FakeNotes(NoteResult.StorageFailure("需要恢复", true)))
-        try {
-            runCurrent()
+            assertEquals(UserPreferences(), model.state.value.preferences)
             assertFalse(model.state.value.ready)
-            assertNotNull(model.state.value.error)
+            assertTrue(bridge.validate(emptyList()))
+            assertEquals(0, constructions)
         } finally { model.viewModelScope.cancel(); Dispatchers.resetMain() }
     }
+
+    @Test fun explicitLifeEntryUsesOneRuntimeAndContinuesFollowingItsPreferences() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        var constructions = 0
+        val runtime = FoundationRuntime(ApplicationProvider.getApplicationContext(), temp.newFolder())
+        val life = LifeRuntimeAccess(Provider { constructions++; runtime }, hints())
+        val model = AppViewModel(life)
+        try {
+            model.ensureLife()
+            withTimeout(30_000) { model.state.first { it.ready } }
+            assertSame(runtime, model.state.value.runtime)
+            repeat(4) { model.ensureLife(); assertSame(runtime, life.open()) }
+            assertEquals(1, constructions)
+            runtime.preferences.setTheme(ThemeMode.DARK)
+            withTimeout(10_000) { model.state.first { it.preferences.theme == ThemeMode.DARK } }
+            assertEquals(ThemeMode.DARK, model.state.value.preferences.theme)
+        } finally { model.viewModelScope.cancel(); runtime.closeAndJoin(); Dispatchers.resetMain() }
+    }
+
+    @Test fun failedConstructionCanBeRetriedWithoutReportingReady() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        var attempts = 0
+        val root = File(temp.newFolder(), "library").apply { writeText("合成故障：这里原本应为目录") }
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        var runtime: FoundationRuntime? = null
+        val life = LifeRuntimeAccess(Provider {
+            attempts++
+            FoundationRuntime(context, root).also { runtime = it }
+        }, hints())
+        val model = AppViewModel(life)
+        try {
+            model.ensureLife()
+            withTimeout(10_000) { model.state.first { it.error != null } }
+            assertFalse(model.state.value.ready)
+            model.ensureLife()
+            assertEquals(1, attempts)
+            check(root.delete())
+            model.ensureLife(retry = true)
+            withTimeout(30_000) { model.state.first { it.ready } }
+            assertEquals(2, attempts)
+        } finally { model.viewModelScope.cancel(); runtime?.closeAndJoin(); Dispatchers.resetMain() }
+    }
+
+    private fun hints() = DisplayPreferencesHint(ApplicationProvider.getApplicationContext())
 }

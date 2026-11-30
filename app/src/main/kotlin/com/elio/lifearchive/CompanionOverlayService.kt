@@ -38,7 +38,7 @@ import kotlin.math.sqrt
 @AndroidEntryPoint
 class CompanionOverlayService : Service() {
     @Inject lateinit var repositoryProvider: Provider<CompanionRepository>
-    @Inject lateinit var preferences: PreferencesRepository
+    @Inject internal lateinit var life: LifeRuntimeAccess
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var wm: WindowManager
     private var sensorManager: SensorManager? = null
@@ -239,7 +239,7 @@ class CompanionOverlayService : Service() {
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { bubble("伙伴暂时无法打开，请关闭后重试。") }
         }
-        scope.launch { preferences.preferences.collect { pref = it; applyPalette() } }
+        scope.launch { life.preferences.collect { pref = it; applyPalette() } }
         scope.launch { while (isActive) { delay(1_000); if (!Settings.canDrawOverlays(this@CompanionOverlayService)) { stopSelf(); break } } }
     }
 
