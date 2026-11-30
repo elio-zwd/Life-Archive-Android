@@ -1,0 +1,944 @@
+From 18a6626a307ee0d344824fa81f3896c9aa7897d3 Mon Sep 17 00:00:00 2001
+From: Elio <elio@local>
+Date: Mon, 23 Nov 2026 12:48:06 +0000
+Subject: [PATCH 1/2] =?UTF-8?q?feat(pet):=20=E6=94=AF=E6=8C=81=E4=BB=8E?=
+ =?UTF-8?q?=E6=9C=AC=E5=9C=B0=E7=9B=AE=E5=BD=95=E6=A0=A1=E9=AA=8C=E5=B9=B6?=
+ =?UTF-8?q?=E5=AF=BC=E5=85=A5=E5=A4=96=E9=83=A8=20.moc3=20=E6=A8=A1?=
+ =?UTF-8?q?=E5=9E=8B=E5=88=B0=E7=A7=81=E6=9C=89=E5=AD=98=E5=82=A8?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../lifearchive/core/live2d/Live2DModel.kt    |  12 +
+ .../data/pet/AndroidCompanionRepository.kt    |  33 ++-
+ .../data/pet/LocalLive2DModelStore.kt         | 258 ++++++++++++++++++
+ .../data/pet/LocalLive2DModelStoreTest.kt     | 117 ++++++++
+ .../domain/pet/CompanionRepository.kt         |  11 +
+ 5 files changed, 427 insertions(+), 4 deletions(-)
+ create mode 100644 data/pet/src/main/kotlin/com/elio/lifearchive/data/pet/LocalLive2DModelStore.kt
+ create mode 100644 data/pet/src/test/kotlin/com/elio/lifearchive/data/pet/LocalLive2DModelStoreTest.kt
+
+diff --git a/core/live2d/src/main/kotlin/com/elio/lifearchive/core/live2d/Live2DModel.kt b/core/live2d/src/main/kotlin/com/elio/lifearchive/core/live2d/Live2DModel.kt
+index a14e2aa..97a945c 100644
+--- a/core/live2d/src/main/kotlin/com/elio/lifearchive/core/live2d/Live2DModel.kt
++++ b/core/live2d/src/main/kotlin/com/elio/lifearchive/core/live2d/Live2DModel.kt
+@@ -22,6 +22,8 @@ data class Live2DModelSpec(
+     val source: Live2DModelSource,
+     val compactScale: Float = 0.74f,
+ ) {
++    val isBuiltIn: Boolean get() = source is Live2DModelSource.Asset
++
+     init {
+         require(id.isNotBlank()) { "模型 ID 不能为空" }
+         require(displayName.isNotBlank()) { "模型显示名不能为空" }
+@@ -66,6 +68,16 @@ object Live2DModelCatalog {
+ 
+     fun unregister(id: String): Boolean = dynamicModels.removeAll { it.id == id }
+ 
++    /** 按持久化外部模型列表幂等同步容器，避免覆盖内置模型或产生重复条目。 */
++    @Synchronized
++    fun syncExternal(specs: List<Live2DModelSpec>) {
++        val builtInIds = builtIn.mapTo(HashSet()) { it.id }
++        val filtered = specs.filter { it.id !in builtInIds }.distinctBy { it.id }
++        if (dynamicModels.toList() == filtered) return
++        dynamicModels.clear()
++        dynamicModels.addAll(filtered)
++    }
++
+     /** 扫描本地目录中的 *.model3.json，便于后续接入外部导入的 Live2D 模型。 */
+     fun discoverInDirectory(
+         id: String,
+diff --git a/data/pet/src/main/kotlin/com/elio/lifearchive/data/pet/AndroidCompanionRepository.kt b/data/pet/src/main/kotlin/com/elio/lifearchive/data/pet/AndroidCompanionRepository.kt
+index 6984543..83fbc57 100644
+--- a/data/pet/src/main/kotlin/com/elio/lifearchive/data/pet/AndroidCompanionRepository.kt
++++ b/data/pet/src/main/kotlin/com/elio/lifearchive/data/pet/AndroidCompanionRepository.kt
+@@ -18,6 +18,7 @@ class AndroidCompanionRepository internal constructor(
+     private val database: () -> CompanionDatabase,
+     private val ai: AiGateway,
+     private val scope: CoroutineScope,
++    private val modelStore: LocalLive2DModelStore? = null,
+     private val loadLines: () -> List<CompanionLine> = { CompanionTrigger.entries.map { CompanionLine(it.name, "嗯，我在。", it, CompanionEmotion.HAPPY) } },
+ ) : CompanionRepository {
+     constructor(context: Context, ai: AiGateway) : this(
+@@ -27,6 +28,7 @@ class AndroidCompanionRepository internal constructor(
+                 .build()
+         },
+         ai, CoroutineScope(SupervisorJob() + Dispatchers.IO),
++        LocalLive2DModelStore(context),
+         { context.applicationContext.assets.open("companion-lines.json").bufferedReader().use { parseCompanionLines(it.readText()) } },
+     )
+     private val mutable = MutableStateFlow(CompanionState())
+@@ -59,10 +61,17 @@ class AndroidCompanionRepository internal constructor(
+ 
+     private fun publish() {
+         val profile = requireNotNull(dao.profile())
+-        mutable.value = CompanionState(true, profile.toDomain(),
+-            dao.messages().map { CompanionMessage(it.id, it.operationId, MessageRole.valueOf(it.role), it.text,
+-                ReplyStatus.valueOf(it.status), it.createdAt, CompanionEmotion.valueOf(it.emotion), it.sourceMessageId, it.error) },
+-            dao.memories().map { CompanionMemory(it.id, it.text, it.sourceMessageId, it.revision) }, decodeOverlay(dao.overlay()))
++        mutable.value = CompanionState(
++            ready = true,
++            profile = profile.toDomain(),
++            messages = dao.messages().map {
++                CompanionMessage(it.id, it.operationId, MessageRole.valueOf(it.role), it.text,
++                    ReplyStatus.valueOf(it.status), it.createdAt, CompanionEmotion.valueOf(it.emotion), it.sourceMessageId, it.error)
++            },
++            memories = dao.memories().map { CompanionMemory(it.id, it.text, it.sourceMessageId, it.revision) },
++            overlay = decodeOverlay(dao.overlay()),
++            importedModels = modelStore?.list().orEmpty(),
++        )
+     }
+     private suspend fun <T> change(profileOnly: Boolean = false, block: () -> T): T = withContext(Dispatchers.IO) {
+         initialize()
+@@ -87,6 +96,22 @@ class AndroidCompanionRepository internal constructor(
+         require(normalized.length in 1..120) { "模型标识无效" }
+         change(profileOnly = true) { dao.model(normalized) }
+     }
++    override suspend fun importModelFromTree(treeUri: String): ImportedLive2DModel = withContext(Dispatchers.IO) {
++        val store = requireNotNull(modelStore) { "当前环境不支持本地模型导入。" }
++        val imported = store.importFromTreeUri(treeUri)
++        change { dao.model(imported.id) }
++        imported
++    }
++    override suspend fun deleteImportedModel(modelId: String): Boolean = withContext(Dispatchers.IO) {
++        val store = modelStore ?: return@withContext false
++        change {
++            val deleted = store.delete(modelId)
++            if (deleted && dao.profile()?.modelId == modelId) {
++                dao.model(DEFAULT_COMPANION_MODEL_ID)
++            }
++            deleted
++        }
++    }
+ 
+     override suspend fun updateOverlay(transform: (OverlaySettings) -> OverlaySettings) {
+         change { dao.overlay(OverlayRow(settings = encodeOverlay(transform(decodeOverlay(dao.overlay())).normalized()))) }
+diff --git a/data/pet/src/main/kotlin/com/elio/lifearchive/data/pet/LocalLive2DModelStore.kt b/data/pet/src/main/kotlin/com/elio/lifearchive/data/pet/LocalLive2DModelStore.kt
+new file mode 100644
+index 0000000..1f1d3fb
+--- /dev/null
++++ b/data/pet/src/main/kotlin/com/elio/lifearchive/data/pet/LocalLive2DModelStore.kt
+@@ -0,0 +1,258 @@
++package com.elio.lifearchive.data.pet
++
++import android.content.ContentResolver
++import android.content.Context
++import android.net.Uri
++import android.provider.DocumentsContract
++import com.elio.lifearchive.domain.pet.ImportedLive2DModel
++import java.io.File
++import java.io.FileInputStream
++import java.io.InputStream
++import java.util.UUID
++import kotlinx.serialization.json.*
++
++/**
++ * 将用户通过系统目录选择器（SAF）或本地目录提供的 Live2D 模型复制到应用私有目录，
++ * 校验 .model3.json、.moc3 与纹理文件完整性，确保页面与悬浮窗服务可脱离外部权限稳定读取。
++ */
++internal class LocalLive2DModelStore(
++    private val modelsRoot: File,
++    private val resolver: ContentResolver? = null,
++) {
++    constructor(context: Context) : this(
++        File(context.applicationContext.filesDir, "companion/models"),
++        context.applicationContext.contentResolver,
++    )
++
++    private data class SourceEntry(val relativePath: String, val open: () -> InputStream)
++
++    fun list(): List<ImportedLive2DModel> {
++        if (!modelsRoot.isDirectory) return emptyList()
++        return modelsRoot.listFiles().orEmpty()
++            .filter { it.isDirectory && it.name.startsWith(ID_PREFIX) }
++            .mapNotNull { dir -> readManifest(dir) }
++            .sortedBy { it.importedAt }
++    }
++
++    fun importFromTreeUri(treeUriString: String): ImportedLive2DModel {
++        val raw = treeUriString.trim()
++        require(raw.isNotEmpty()) { "未选择模型文件夹。" }
++        require(list().size < MAX_IMPORTED_MODELS) { "本地导入模型已达 $MAX_IMPORTED_MODELS 个上限，请先移除不用的模型。" }
++
++        val uri = Uri.parse(raw)
++        val entries = when (uri.scheme?.lowercase()) {
++            "file" -> collectFromDirectory(File(requireNotNull(uri.path) { "目录路径无效。" }))
++            "content" -> collectFromDocumentTree(requireNotNull(resolver) { "当前环境不支持读取系统目录。" }, uri)
++            else -> throw IllegalArgumentException("不支持的目录地址，请重新选择模型文件夹。")
++        }
++        return stageValidateAndCommit(entries)
++    }
++
++    fun delete(modelId: String): Boolean {
++        val id = modelId.trim()
++        if (!id.startsWith(ID_PREFIX) || '/' in id || '\\' in id || ".." in id) return false
++        val target = File(modelsRoot, id)
++        if (!isChildPath(modelsRoot, target) || !target.exists()) return false
++        return target.deleteRecursively()
++    }
++
++    private fun stageValidateAndCommit(entries: List<SourceEntry>): ImportedLive2DModel {
++        require(entries.isNotEmpty()) { "所选文件夹为空，请选择包含 .model3.json 和 .moc3 的模型目录。" }
++        val (modelRootPrefix, modelJsonEntry) = locateModelJson(entries)
++        val scopedEntries = entries.mapNotNull { entry ->
++            val rel = if (modelRootPrefix.isEmpty()) entry.relativePath
++            else if (entry.relativePath.startsWith(modelRootPrefix)) entry.relativePath.removePrefix(modelRootPrefix)
++            else return@mapNotNull null
++            val safe = sanitizeRelativePath(rel) ?: return@mapNotNull null
++            entry.copy(relativePath = safe)
++        }
++        require(scopedEntries.size <= MAX_FILES_PER_MODEL) { "文件夹内文件超过 $MAX_FILES_PER_MODEL 个，请仅选择单个 Live2D 模型目录。" }
++
++        val id = ID_PREFIX + UUID.randomUUID().toString().replace("-", "").take(10)
++        modelsRoot.mkdirs()
++        val staging = File(modelsRoot, ".staging-$id")
++        val target = File(modelsRoot, id)
++        try {
++            staging.mkdirs()
++            var totalBytes = 0L
++            for (entry in scopedEntries) {
++                val dest = File(staging, entry.relativePath)
++                require(isChildPath(staging, dest)) { "检测到不安全的文件路径：${entry.relativePath}" }
++                dest.parentFile?.mkdirs()
++                entry.open().use { input ->
++                    dest.outputStream().use { output ->
++                        val buffer = ByteArray(8192)
++                        while (true) {
++                            val read = input.read(buffer)
++                            if (read == -1) break
++                            totalBytes += read
++                            require(totalBytes <= MAX_BYTES_PER_MODEL) { "模型体积超过 80 MB 上限，请确认选择的是单个 Live2D 模型文件夹。" }
++                            output.write(buffer, 0, read)
++                        }
++                    }
++                }
++            }
++
++            val modelJsonRel = modelJsonEntry.relativePath.removePrefix(modelRootPrefix)
++            val modelJsonFile = File(staging, modelJsonRel)
++            validateModelPackage(staging, modelJsonFile)
++
++            val rawName = modelJsonFile.name.removeSuffix(".model3.json").trim()
++            val displayName = rawName.ifBlank { "本地模型" }.take(32)
++            val importedAt = System.currentTimeMillis()
++            val manifest = buildJsonObject {
++                put("id", id)
++                put("displayName", displayName)
++                put("modelJson", modelJsonRel)
++                put("importedAt", importedAt)
++            }.toString()
++            File(staging, MANIFEST_FILE).writeText(manifest, Charsets.UTF_8)
++
++            check(staging.renameTo(target)) { "保存模型到私有目录失败，请重试。" }
++            return ImportedLive2DModel(
++                id = id,
++                displayName = displayName,
++                directoryPath = target.absolutePath,
++                modelJson = modelJsonRel,
++                importedAt = importedAt,
++            )
++        } catch (error: Exception) {
++            staging.deleteRecursively()
++            target.deleteRecursively()
++            throw error
++        }
++    }
++
++    private fun locateModelJson(entries: List<SourceEntry>): Pair<String, SourceEntry> {
++        val candidates = entries.filter { it.relativePath.endsWith(".model3.json", ignoreCase = true) }
++        val topLevel = candidates.firstOrNull { '/' !in it.relativePath }
++        if (topLevel != null) return "" to topLevel
++        val oneLevelDown = candidates.firstOrNull { it.relativePath.count { ch -> ch == '/' } == 1 }
++        if (oneLevelDown != null) {
++            val prefix = oneLevelDown.relativePath.substringBefore('/') + "/"
++            return prefix to oneLevelDown
++        }
++        throw IllegalArgumentException("未在所选目录找到 .model3.json，请选择解压后的单个 Live2D 模型文件夹。")
++    }
++
++    private fun validateModelPackage(root: File, modelJsonFile: File) {
++        require(modelJsonFile.isFile) { "缺少模型描述文件（.model3.json）。" }
++        val rootObj = runCatching { Json.parseToJsonElement(modelJsonFile.readText(Charsets.UTF_8)).jsonObject }
++            .getOrElse { throw IllegalArgumentException("模型描述文件（.model3.json）格式无效。") }
++        val refs = rootObj["FileReferences"]?.jsonObject
++            ?: throw IllegalArgumentException(".model3.json 缺少 FileReferences 字段。")
++
++        val mocRel = refs["Moc"]?.jsonPrimitive?.contentOrNull?.let(::sanitizeRelativePath)
++            ?: throw IllegalArgumentException(".model3.json 未指定有效的 .moc3 文件。")
++        require(mocRel.endsWith(".moc3", ignoreCase = true)) { "模型入口必须为 .moc3 文件：$mocRel" }
++        val mocFile = File(root, mocRel)
++        require(isChildPath(root, mocFile) && mocFile.isFile && mocFile.length() > 0L) {
++            "缺少有效的模型文件：$mocRel"
++        }
++
++        val textures = refs["Textures"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }?.filter { it.isNotBlank() }.orEmpty()
++        require(textures.isNotEmpty()) { ".model3.json 缺少纹理列表（Textures）。" }
++        textures.forEach { tex ->
++            val safeTex = sanitizeRelativePath(tex) ?: throw IllegalArgumentException("纹理路径无效：$tex")
++            val texFile = File(root, safeTex)
++            require(isChildPath(root, texFile) && texFile.isFile && texFile.length() > 0L) {
++                "缺少模型纹理文件：$safeTex"
++            }
++        }
++    }
++
++    private fun collectFromDirectory(root: File): List<SourceEntry> {
++        require(root.isDirectory) { "所选路径不是有效文件夹。" }
++        val result = mutableListOf<SourceEntry>()
++        fun walk(dir: File, prefix: String, depth: Int) {
++            if (depth > MAX_SCAN_DEPTH) return
++            dir.listFiles().orEmpty().sortedBy { it.name }.forEach { child ->
++                if (child.name.startsWith(".")) return@forEach
++                val rel = if (prefix.isEmpty()) child.name else "$prefix/${child.name}"
++                if (child.isDirectory) {
++                    walk(child, rel, depth + 1)
++                } else if (child.isFile) {
++                    require(result.size < MAX_SCAN_FILES) { "所选目录文件过多，请直接选择单个 Live2D 模型文件夹。" }
++                    result += SourceEntry(rel) { FileInputStream(child) }
++                }
++            }
++        }
++        walk(root, "", 0)
++        return result
++    }
++
++    private fun collectFromDocumentTree(resolver: ContentResolver, treeUri: Uri): List<SourceEntry> {
++        val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }
++            .getOrElse { throw IllegalArgumentException("无法读取所选目录，请重新授权选择文件夹。") }
++        val result = mutableListOf<SourceEntry>()
++        fun walk(parentDocId: String, prefix: String, depth: Int) {
++            if (depth > MAX_SCAN_DEPTH) return
++            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
++            val projection = arrayOf(
++                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
++                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
++                DocumentsContract.Document.COLUMN_MIME_TYPE,
++            )
++            resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
++                val idCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
++                val nameCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
++                val mimeCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
++                while (cursor.moveToNext()) {
++                    val docId = cursor.getString(idCol) ?: continue
++                    val name = cursor.getString(nameCol)?.trim().orEmpty()
++                    if (name.isEmpty() || name.startsWith(".")) continue
++                    val mime = cursor.getString(mimeCol)
++                    val rel = if (prefix.isEmpty()) name else "$prefix/$name"
++                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
++                        walk(docId, rel, depth + 1)
++                    } else {
++                        require(result.size < MAX_SCAN_FILES) { "所选目录文件过多，请直接选择单个 Live2D 模型文件夹。" }
++                        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
++                        result += SourceEntry(rel) {
++                            resolver.openInputStream(docUri) ?: throw IllegalStateException("无法读取文件：$rel")
++                        }
++                    }
++                }
++            }
++        }
++        walk(rootDocId, "", 0)
++        return result
++    }
++
++    private fun readManifest(dir: File): ImportedLive2DModel? {
++        val file = File(dir, MANIFEST_FILE)
++        if (!file.isFile) return null
++        val obj = runCatching { Json.parseToJsonElement(file.readText(Charsets.UTF_8)).jsonObject }.getOrNull() ?: return null
++        val id = obj["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it == dir.name } ?: return null
++        val displayName = obj["displayName"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
++        val modelJson = obj["modelJson"]?.jsonPrimitive?.contentOrNull?.let(::sanitizeRelativePath) ?: return null
++        val importedAt = obj["importedAt"]?.jsonPrimitive?.longOrNull ?: 0L
++        val jsonFile = File(dir, modelJson)
++        if (!isChildPath(dir, jsonFile) || !jsonFile.isFile) return null
++        return ImportedLive2DModel(id, displayName, dir.absolutePath, modelJson, importedAt)
++    }
++
++    private fun sanitizeRelativePath(raw: String): String? {
++        val normalized = raw.replace('\\', '/').trim().removePrefix("./")
++        if (normalized.isEmpty() || normalized.startsWith('/')) return null
++        val segments = normalized.split('/')
++        if (segments.any { it.isEmpty() || it == "." || it == ".." }) return null
++        return segments.joinToString("/")
++    }
++
++    private fun isChildPath(parent: File, child: File): Boolean {
++        val parentPath = parent.canonicalFile.toPath()
++        val childPath = child.canonicalFile.toPath()
++        return childPath.startsWith(parentPath) && childPath != parentPath
++    }
++
++    companion object {
++        private const val ID_PREFIX = "local-"
++        private const val MANIFEST_FILE = ".life-archive-model.json"
++        private const val MAX_IMPORTED_MODELS = 20
++        private const val MAX_FILES_PER_MODEL = 400
++        private const val MAX_SCAN_FILES = 600
++        private const val MAX_SCAN_DEPTH = 4
++        private const val MAX_BYTES_PER_MODEL = 80L * 1024L * 1024L
++    }
++}
+diff --git a/data/pet/src/test/kotlin/com/elio/lifearchive/data/pet/LocalLive2DModelStoreTest.kt b/data/pet/src/test/kotlin/com/elio/lifearchive/data/pet/LocalLive2DModelStoreTest.kt
+new file mode 100644
+index 0000000..72ae4a7
+--- /dev/null
++++ b/data/pet/src/test/kotlin/com/elio/lifearchive/data/pet/LocalLive2DModelStoreTest.kt
+@@ -0,0 +1,117 @@
++package com.elio.lifearchive.data.pet
++
++import android.content.Context
++import android.net.Uri
++import androidx.room.Room
++import androidx.test.core.app.ApplicationProvider
++import com.elio.lifearchive.domain.ai.AiGateway
++import com.elio.lifearchive.domain.pet.DEFAULT_COMPANION_MODEL_ID
++import java.io.File
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.cancel
++import kotlinx.coroutines.runBlocking
++import org.junit.Assert.*
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.annotation.Config
++
++@RunWith(RobolectricTestRunner::class)
++@Config(sdk = [34])
++class LocalLive2DModelStoreTest {
++    private val context get() = ApplicationProvider.getApplicationContext<Context>()
++
++    private fun createTempDir(prefix: String): File =
++        File.createTempFile(prefix, "").apply { delete(); mkdirs() }
++
++    private fun writeValidModel(dir: File, name: String) {
++        dir.mkdirs()
++        File(dir, "$name.moc3").writeBytes(byteArrayOf(0x4D, 0x4F, 0x43, 0x33, 1, 2, 3))
++        File(dir, "$name.2048").mkdirs()
++        File(dir, "$name.2048/texture_00.png").writeBytes(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47))
++        File(dir, "$name.model3.json").writeText(
++            """
++            {
++              "Version": 3,
++              "FileReferences": {
++                "Moc": "$name.moc3",
++                "Textures": ["$name.2048/texture_00.png"]
++              }
++            }
++            """.trimIndent(),
++        )
++    }
++
++    @Test fun importNestedFolderPersistsModelSwitchesSelectionAndDeletesCleanly() = runBlocking {
++        val storageRoot = createTempDir("models-store")
++        val sourceWrapper = createTempDir("models-source")
++        val dbName = "pet-import-${java.util.UUID.randomUUID()}.db"
++        val db = Room.databaseBuilder(context, CompanionDatabase::class.java, dbName)
++            .addMigrations(CompanionDatabase.MIGRATION_1_2, CompanionDatabase.MIGRATION_2_3)
++            .allowMainThreadQueries()
++            .build()
++        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
++        try {
++            // 模拟用户解压后多套了一层目录
++            writeValidModel(File(sourceWrapper, "Tororo"), "Tororo")
++            val store = LocalLive2DModelStore(storageRoot)
++            val repo = AndroidCompanionRepository({ db }, AiGateway { error("不能联网") }, scope, modelStore = store)
++            repo.initialize()
++            assertTrue(repo.state.value.importedModels.isEmpty())
++
++            val imported = repo.importModelFromTree(Uri.fromFile(sourceWrapper).toString())
++            assertEquals("Tororo", imported.displayName)
++            assertEquals("Tororo.model3.json", imported.modelJson)
++            assertEquals(imported.id, repo.state.value.profile.modelId)
++            assertEquals(1, repo.state.value.importedModels.size)
++            assertTrue(File(imported.directoryPath, "Tororo.moc3").isFile)
++
++            assertTrue(repo.deleteImportedModel(imported.id))
++            assertTrue(repo.state.value.importedModels.isEmpty())
++            assertEquals(DEFAULT_COMPANION_MODEL_ID, repo.state.value.profile.modelId)
++            assertFalse(File(imported.directoryPath).exists())
++        } finally {
++            scope.cancel()
++            db.close()
++            storageRoot.deleteRecursively()
++            sourceWrapper.deleteRecursively()
++        }
++    }
++
++    @Test fun invalidOrTraversalModelPackageIsRejectedWithoutLeavingStagingFiles() {
++        val storageRoot = createTempDir("models-store-bad")
++        val missingMocDir = createTempDir("models-no-moc")
++        val traversalDir = createTempDir("models-traversal")
++        try {
++            val store = LocalLive2DModelStore(storageRoot)
++
++            File(missingMocDir, "Broken.model3.json").writeText(
++                """{"Version":3,"FileReferences":{"Moc":"Broken.moc3","Textures":["tex.png"]}}""",
++            )
++            try {
++                store.importFromTreeUri(Uri.fromFile(missingMocDir).toString())
++                fail("缺少 .moc3 时应拒绝导入")
++            } catch (expected: IllegalArgumentException) {
++                assertTrue(expected.message.orEmpty().contains(".moc3"))
++            }
++
++            File(traversalDir, "Bad.model3.json").writeText(
++                """{"Version":3,"FileReferences":{"Moc":"../escape.moc3","Textures":["tex.png"]}}""",
++            )
++            try {
++                store.importFromTreeUri(Uri.fromFile(traversalDir).toString())
++                fail("路径穿越应被拒绝")
++            } catch (_: IllegalArgumentException) {
++            }
++
++            assertTrue(store.list().isEmpty())
++            assertTrue(storageRoot.listFiles().orEmpty().isEmpty())
++        } finally {
++            storageRoot.deleteRecursively()
++            missingMocDir.deleteRecursively()
++            traversalDir.deleteRecursively()
++        }
++    }
++}
+diff --git a/domain/pet/src/main/kotlin/com/elio/lifearchive/domain/pet/CompanionRepository.kt b/domain/pet/src/main/kotlin/com/elio/lifearchive/domain/pet/CompanionRepository.kt
+index 6a45342..8b53a9b 100644
+--- a/domain/pet/src/main/kotlin/com/elio/lifearchive/domain/pet/CompanionRepository.kt
++++ b/domain/pet/src/main/kotlin/com/elio/lifearchive/domain/pet/CompanionRepository.kt
+@@ -4,6 +4,14 @@ import kotlinx.coroutines.flow.StateFlow
+ 
+ const val DEFAULT_COMPANION_MODEL_ID = "Hiyori"
+ 
++data class ImportedLive2DModel(
++    val id: String,
++    val displayName: String,
++    val directoryPath: String,
++    val modelJson: String,
++    val importedAt: Long,
++)
++
+ data class CompanionProfile(
+     val name: String = "伙伴",
+     val personality: String = "温和、自然、有主见。认真倾听，记得共同经历，尊重用户的选择，不用奖惩或内疚感催促用户。",
+@@ -32,6 +40,7 @@ data class CompanionState(
+     val messages: List<CompanionMessage> = emptyList(),
+     val memories: List<CompanionMemory> = emptyList(),
+     val overlay: OverlaySettings = OverlaySettings(),
++    val importedModels: List<ImportedLive2DModel> = emptyList(),
+ ) {
+     val generating: Boolean get() = messages.any { it.status == ReplyStatus.GENERATING }
+ }
+@@ -43,6 +52,8 @@ interface CompanionRepository {
+     suspend fun saveDraft(text: String)
+     suspend fun setInAppVisible(visible: Boolean)
+     suspend fun selectModel(modelId: String)
++    suspend fun importModelFromTree(treeUri: String): ImportedLive2DModel
++    suspend fun deleteImportedModel(modelId: String): Boolean
+     suspend fun send(text: String, operationId: String): Boolean
+     suspend fun retry(messageId: String): Boolean
+     suspend fun cancel()
+-- 
+2.39.5
+
+
+From c36f1a28358beb73e3e11f1d503be1e3570de35f Mon Sep 17 00:00:00 2001
+From: Elio <elio@local>
+Date: Mon, 23 Nov 2026 12:48:06 +0000
+Subject: [PATCH 2/2] =?UTF-8?q?feat(pet):=20=E5=9C=A8=E4=BC=99=E4=BC=B4?=
+ =?UTF-8?q?=E8=AE=BE=E7=BD=AE=E9=A1=B5=E5=A2=9E=E5=8A=A0=E6=9C=AC=E5=9C=B0?=
+ =?UTF-8?q?=E6=A8=A1=E5=9E=8B=E5=AF=BC=E5=85=A5/=E7=A7=BB=E9=99=A4?=
+ =?UTF-8?q?=E5=85=A5=E5=8F=A3=E5=B9=B6=E5=90=8C=E6=AD=A5=E6=82=AC=E6=B5=AE?=
+ =?UTF-8?q?=E7=AA=97?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../lifearchive/CompanionOverlayService.kt    |  6 +++
+ feature/pet/build.gradle.kts                  |  1 +
+ .../feature/pet/CompanionAvatar.kt            |  1 +
+ .../feature/pet/CompanionConversation.kt      |  1 +
+ .../feature/pet/CompanionMemories.kt          |  1 +
+ .../feature/pet/CompanionModelSync.kt         | 19 +++++++++
+ .../lifearchive/feature/pet/CompanionRoute.kt | 31 ++++++++++++--
+ .../feature/pet/CompanionSettings.kt          | 42 ++++++++++++++++++-
+ .../feature/pet/CompanionViewModel.kt         | 33 ++++++++++++++-
+ .../feature/pet/CompanionLayoutsTest.kt       | 29 +++++++++++++
+ .../feature/pet/CompanionViewModelTest.kt     | 35 ++++++++++++++++
+ 11 files changed, 194 insertions(+), 5 deletions(-)
+ create mode 100644 feature/pet/src/main/kotlin/com/elio/lifearchive/feature/pet/CompanionModelSync.kt
+
+diff --git a/app/src/main/kotlin/com/elio/lifearchive/CompanionOverlayService.kt b/app/src/main/kotlin/com/elio/lifearchive/CompanionOverlayService.kt
+index 740aee3..0fe6e48 100644
+--- a/app/src/main/kotlin/com/elio/lifearchive/CompanionOverlayService.kt
++++ b/app/src/main/kotlin/com/elio/lifearchive/CompanionOverlayService.kt
+@@ -13,6 +13,9 @@ import android.widget.*
+ import androidx.compose.ui.graphics.toArgb
+ import com.elio.lifearchive.core.designsystem.DocumentPalette
+ import com.elio.lifearchive.core.designsystem.colors
++import com.elio.lifearchive.core.live2d.Live2DModelCatalog
++import com.elio.lifearchive.core.live2d.Live2DModelSource
++import com.elio.lifearchive.core.live2d.Live2DModelSpec
+ import com.elio.lifearchive.core.preferences.*
+ import com.elio.lifearchive.domain.pet.*
+ import dagger.hilt.android.AndroidEntryPoint
+@@ -135,6 +138,9 @@ class CompanionOverlayService : Service() {
+                 repository = repo
+                 repo.state.collect { state ->
+                     val first = !initialized
++                    Live2DModelCatalog.syncExternal(state.importedModels.map {
++                        Live2DModelSpec(it.id, it.displayName, "本地导入模型", Live2DModelSource.Directory(it.directoryPath, it.modelJson))
++                    })
+                     view.model.setModel(state.profile.modelId)
+                     if (!dragging && state.overlay != lastSettings) placeRole(state.overlay)
+                     lastSettings = state.overlay
+diff --git a/feature/pet/build.gradle.kts b/feature/pet/build.gradle.kts
+index 70d9dfd..36cd648 100644
+--- a/feature/pet/build.gradle.kts
++++ b/feature/pet/build.gradle.kts
+@@ -20,6 +20,7 @@ dependencies {
+     api(project(":domain:pet"))
+     implementation(project(":domain:ai"))
+     implementation(platform(libs.androidx.compose.bom))
++    implementation(libs.androidx.activity.compose)
+     implementation(libs.androidx.compose.foundation)
+     implementation(libs.androidx.compose.material3)
+     implementation(libs.androidx.compose.ui)
+diff --git a/feature/pet/src/main/kotlin/com/elio/lifearchive/feature/pet/CompanionAvatar.kt b/feature/pet/src/main/kotlin/com/elio/lifearchive/feature/pet/CompanionAvatar.kt
+index af9f968..d92512b 100644
+--- a/feature/pet/src/main/kotlin/com/elio/lifearchive/feature/pet/CompanionAvatar.kt
++++ b/feature/pet/src/main/kotlin/com/elio/lifearchive/feature/pet/CompanionAvatar.kt
+@@ -30,6 +30,7 @@ fun CompanionAvatar(state: CompanionState, modifier: Modifier = Modifier, onTap:
+     }
+     Box(modifier) {
+         AndroidView(factory = { view }, modifier = Modifier.fillMaxSize(), update = {
++            syncLive2DCatalog(state.importedModels)
+             it.allowParentScroll = allowParentScroll
+             it.onStatus = { error -> status = error }
+             it.onTap = { currentTap() }
+diff --git a/feature/pet/src/main/kotlin/com/elio/lifearchive/feature/pet/CompanionConversation.kt b/feature/pet/src/main/kotlin/com/elio/lifearchive/feature/pet/CompanionConversation.kt
+index 26abc7b..51cd074 100644
+--- a/feature/pet/src/main/kotlin/com/elio/lifearchive/feature/pet/CompanionConversation.kt
++++ b/feature/pet/src/main/kotlin/com/elio/lifearchive/feature/pet/CompanionConversation.kt
+@@ -38,6 +38,7 @@ internal fun CompanionConversation(
+     }
+     val keyboardOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+     val colors = MaterialTheme.colorScheme
++    syncLive2DCatalog(state.importedModels)
+     val currentModel = Live2DModelCatalog.resolve(state.profile.modelId)
+     BoxWithConstraints(Modifier.fillMaxSize().testTag("pet-conversation")) {
+         val stageFits = !keyboardOpen && maxHeight >= 280.dp
+diff --git a/feature/pet/src/main/kotlin/com/elio/lifearchive/feature/pet/CompanionMemories.kt b/feature/pet/src/main/kotlin/com/elio/lifearchive/feature/pet/CompanionMemories.kt
+index 1b2b382..76a9678 100644
+--- a/feature/pet/src/main/kotlin/com/elio/lifearchive/feature/pet/CompanionMemories.kt
++++ b/feature/pet/src/main/kotlin/com/elio/lifearchive/feature/pet/CompanionMemories.kt
+@@ -41,6 +41,7 @@ internal fun CompanionMemories(
+ ) {
+     val colors = MaterialTheme.colorScheme
+     val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
++    syncLive2DCatalog(state.importedModels)
+     val currentModel = Live2DModelCatalog.resolve(state.profile.modelId)
+     LazyVerticalStaggeredGrid(
+         columns = StaggeredGridCells.Adaptive(150.dp * fontScale),
+diff --git a/feature/pet/src/main/kotlin/com/elio/lifearchive/feature/pet/CompanionModelSync.kt b/feature/pet/src/main/kotlin/com/elio/lifearchive/feature/pet/CompanionModelSync.kt
+new file mode 100644
+index 0000000..d927ebb
+--- /dev/null
++++ b/feature/pet/src/main/kotlin/com/elio/lifearchive/feature/pet/CompanionModelSync.kt
+@@ -0,0 +1,19 @@
++package com.elio.lifearchive.feature.pet
++
++import com.elio.lifearchive.core.live2d.Live2DModelCatalog
++import com.elio.lifearchive.core.live2d.Live2DModelSource
++import com.elio.lifearchive.core.live2d.Live2DModelSpec
++import com.elio.lifearchive.domain.pet.ImportedLive2DModel
++
++internal fun syncLive2DCatalog(importedModels: List<ImportedLive2DModel>): List<Live2DModelSpec> {
++    val external = importedModels.map { model ->
++        Live2DModelSpec(
++            id = model.id,
++            displayName = model.displayName,
++            subtitle = "本地导入模型",
++            source = Live2DModelSource.Directory(model.directoryPath, model.modelJson),
++        )
++    }
++    Live2DModelCatalog.syncExternal(external)
++    return Live2DModelCatalog.all()
++}
+diff --git a/feature/pet/src/main/kotlin/com/elio/lifearchive/feature/pet/CompanionRoute.kt b/feature/pet/src/main/kotlin/com/elio/lifearchive/feature/pet/CompanionRoute.kt
+index 6adf95e..5245f44 100644
+--- a/feature/pet/src/main/kotlin/com/elio/lifearchive/feature/pet/CompanionRoute.kt
++++ b/feature/pet/src/main/kotlin/com/elio/lifearchive/feature/pet/CompanionRoute.kt
+@@ -1,5 +1,7 @@
+ package com.elio.lifearchive.feature.pet
+ 
++import androidx.activity.compose.rememberLauncherForActivityResult
++import androidx.activity.result.contract.ActivityResultContracts
+ import androidx.compose.foundation.layout.*
+ import androidx.compose.foundation.lazy.LazyColumn
+ import androidx.compose.foundation.lazy.items
+@@ -16,6 +18,7 @@ import androidx.lifecycle.ViewModelProvider
+ import androidx.lifecycle.compose.collectAsStateWithLifecycle
+ import androidx.lifecycle.viewmodel.compose.viewModel
+ import com.elio.jianyu.network.*
++import com.elio.lifearchive.core.live2d.Live2DModelSpec
+ import com.elio.lifearchive.domain.pet.*
+ 
+ 
+@@ -34,11 +37,17 @@ fun CompanionRoute(
+     val state by model.state.collectAsStateWithLifecycle()
+     val draft by model.draft.collectAsStateWithLifecycle()
+     val error by model.error.collectAsStateWithLifecycle()
++    val importingModel by model.importingModel.collectAsStateWithLifecycle()
++    val modelNotice by model.modelNotice.collectAsStateWithLifecycle()
+     val focus = androidx.compose.ui.platform.LocalFocusManager.current
+     var tab by rememberSaveable { mutableIntStateOf(0) }
+     var handledChatRequest by rememberSaveable { mutableLongStateOf(0) }
+     var handledSettingsRequest by rememberSaveable { mutableLongStateOf(0) }
+     var desktopSettings by rememberSaveable { mutableStateOf(false) }
++    var deleteModelTarget by remember { mutableStateOf<Live2DModelSpec?>(null) }
++    val modelTreePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
++        if (uri != null) model.importModelFromTree(uri.toString())
++    }
+     LaunchedEffect(openSettingsRequest) {
+         if (openSettingsRequest > handledSettingsRequest) { tab = 2; handledSettingsRequest = openSettingsRequest }
+     }
+@@ -98,9 +107,21 @@ fun CompanionRoute(
+                     )
+                 }
+                 else -> {
+-                    CompanionSettings(state, { focus.clearFocus(); model.dismissError(); editProfile = true }, { model.visible(it) }, onOverlay, onStopOverlay,
+-                        { showAi = true }, avatar = { CompanionAvatar(state, it, allowParentScroll = true) },
+-                        onDesktopSettings = { desktopSettings = true }, onSelectModel = model::selectModel)
++                    CompanionSettings(
++                        state = state,
++                        onEdit = { focus.clearFocus(); model.dismissError(); editProfile = true },
++                        onVisible = { model.visible(it) },
++                        onOverlay = onOverlay,
++                        onStopOverlay = onStopOverlay,
++                        onAi = { showAi = true },
++                        avatar = { CompanionAvatar(state, it, allowParentScroll = true) },
++                        onDesktopSettings = { desktopSettings = true },
++                        onSelectModel = model::selectModel,
++                        onImportModel = { model.clearModelNotice(); modelTreePicker.launch(null) },
++                        onDeleteModel = { deleteModelTarget = it },
++                        importingModel = importingModel,
++                        modelNotice = modelNotice,
++                    )
+                 }
+             }
+         }
+@@ -113,6 +134,10 @@ fun CompanionRoute(
+         text = { Text("删除后，后续交流不再使用这条记忆；原对话仍保留。") },
+         confirmButton = { TextButton(onClick = { model.delete(memory); deleteMemory = null }) { Text("删除") } },
+         dismissButton = { TextButton(onClick = { deleteMemory = null }) { Text("取消") } }) }
++    deleteModelTarget?.let { target -> AlertDialog(onDismissRequest = { deleteModelTarget = null }, title = { Text("移除「${target.displayName}」？") },
++        text = { Text("将删除应用私有目录中复制的该模型文件，并自动切回默认形象；手机原始文件夹不受影响。") },
++        confirmButton = { TextButton(onClick = { model.deleteImportedModel(target.id); deleteModelTarget = null }) { Text("移除") } },
++        dismissButton = { TextButton(onClick = { deleteModelTarget = null }) { Text("取消") } }) }
+     if (editProfile) ProfileEditorSheet(state.profile, onDismiss = { editProfile = false }, errorMessage = error, onSave = model::saveProfile)
+     if (showAi) SharedAiDialog(ai, model) { showAi = false }
+     if (desktopSettings) DesktopCompanionSettings(state.overlay, { desktopSettings = false }, model::overlaySettings)
+diff --git a/feature/pet/src/main/kotlin/com/elio/lifearchive/feature/pet/CompanionSettings.kt b/feature/pet/src/main/kotlin/com/elio/lifearchive/feature/pet/CompanionSettings.kt
+index 8941cb8..666f3c9 100644
+--- a/feature/pet/src/main/kotlin/com/elio/lifearchive/feature/pet/CompanionSettings.kt
++++ b/feature/pet/src/main/kotlin/com/elio/lifearchive/feature/pet/CompanionSettings.kt
+@@ -29,7 +29,11 @@ internal fun CompanionSettings(
+     avatar: @Composable (Modifier) -> Unit,
+     onDesktopSettings: () -> Unit = {},
+     onSelectModel: (String) -> Unit = {},
+-    models: List<Live2DModelSpec> = Live2DModelCatalog.all(),
++    onImportModel: () -> Unit = {},
++    onDeleteModel: (Live2DModelSpec) -> Unit = {},
++    importingModel: Boolean = false,
++    modelNotice: String? = null,
++    models: List<Live2DModelSpec> = syncLive2DCatalog(state.importedModels),
+ ) {
+     val colors = MaterialTheme.colorScheme
+     val currentModel = models.firstOrNull { it.id == state.profile.modelId } ?: Live2DModelCatalog.resolve(state.profile.modelId)
+@@ -67,6 +71,42 @@ internal fun CompanionSettings(
+                         )
+                     }
+                 }
++                FlowRow(
++                    modifier = Modifier.padding(top = 10.dp),
++                    horizontalArrangement = Arrangement.spacedBy(8.dp),
++                    verticalArrangement = Arrangement.spacedBy(6.dp),
++                ) {
++                    FilledTonalButton(
++                        onClick = onImportModel,
++                        enabled = !importingModel,
++                        modifier = Modifier.testTag("pet-model-import"),
++                    ) {
++                        Text(if (importingModel) "导入中…" else "导入本地模型")
++                    }
++                    if (!currentModel.isBuiltIn) {
++                        OutlinedButton(
++                            onClick = { onDeleteModel(currentModel) },
++                            enabled = !importingModel,
++                            modifier = Modifier.testTag("pet-model-delete"),
++                        ) {
++                            Text("移除当前导入")
++                        }
++                    }
++                }
++                Text(
++                    "选择手机本地包含 .model3.json、.moc3 与纹理的文件夹，将自动复制到应用私有目录。",
++                    Modifier.padding(top = 8.dp),
++                    style = MaterialTheme.typography.bodySmall,
++                    color = colors.onSurfaceVariant,
++                )
++                modelNotice?.let { notice ->
++                    Text(
++                        notice,
++                        Modifier.padding(top = 6.dp).testTag("pet-model-notice"),
++                        style = MaterialTheme.typography.bodySmall,
++                        color = colors.primary,
++                    )
++                }
+             }
+         }
+         Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp)) {
+diff --git a/feature/pet/src/main/kotlin/com/elio/lifearchive/feature/pet/CompanionViewModel.kt b/feature/pet/src/main/kotlin/com/elio/lifearchive/feature/pet/CompanionViewModel.kt
+index bfeae0e..2305483 100644
+--- a/feature/pet/src/main/kotlin/com/elio/lifearchive/feature/pet/CompanionViewModel.kt
++++ b/feature/pet/src/main/kotlin/com/elio/lifearchive/feature/pet/CompanionViewModel.kt
+@@ -24,6 +24,10 @@ class CompanionViewModel(private val repository: CompanionRepository) : ViewMode
+     val draft = mutableDraft.asStateFlow()
+     private val mutableError = MutableStateFlow<String?>(null)
+     val error = mutableError.asStateFlow()
++    private val mutableImportingModel = MutableStateFlow(false)
++    val importingModel = mutableImportingModel.asStateFlow()
++    private val mutableModelNotice = MutableStateFlow<String?>(null)
++    val modelNotice = mutableModelNotice.asStateFlow()
+     private var draftWrite: Job? = null
+     private var sending = false
+     private var operation = UUID.randomUUID().toString()
+@@ -73,7 +77,34 @@ class CompanionViewModel(private val repository: CompanionRepository) : ViewMode
+     fun cancel() = action { repository.cancel() }
+     fun profile(name: String, personality: String) = action { repository.updateProfile(name, personality) }
+     fun visible(visible: Boolean) = action { repository.setInAppVisible(visible) }
+-    fun selectModel(modelId: String) = action { repository.selectModel(modelId) }
++    fun selectModel(modelId: String) = action {
++        mutableModelNotice.value = null
++        repository.selectModel(modelId)
++    }
++    fun importModelFromTree(treeUri: String) {
++        if (mutableImportingModel.value) return
++        mutableImportingModel.value = true
++        mutableModelNotice.value = null
++        viewModelScope.launch {
++            try {
++                val imported = repository.importModelFromTree(treeUri)
++                mutableModelNotice.value = "已导入「${imported.displayName}」并切换。"
++            } catch (cancelled: CancellationException) {
++                throw cancelled
++            } catch (error: IllegalArgumentException) {
++                mutableModelNotice.value = error.message?.takeIf { it.isNotBlank() } ?: "模型文件夹格式不符合要求。"
++            } catch (error: Exception) {
++                mutableModelNotice.value = error.message?.takeIf { it.isNotBlank() } ?: "导入失败，请确认所选目录包含 .model3.json 与 .moc3 文件。"
++            } finally {
++                mutableImportingModel.value = false
++            }
++        }
++    }
++    fun deleteImportedModel(modelId: String) = action {
++        val removed = repository.deleteImportedModel(modelId)
++        mutableModelNotice.value = if (removed) "已移除本地导入模型。" else "未找到可移除的本地模型。"
++    }
++    fun clearModelNotice() { mutableModelNotice.value = null }
+     fun overlaySettings(value: OverlaySettings) = action {
+         repository.updateOverlay { it.copy(heightFraction = value.heightFraction, greetingMode = value.greetingMode,
+             quietStartHour = value.quietStartHour, quietEndHour = value.quietEndHour) }
+diff --git a/feature/pet/src/test/kotlin/com/elio/lifearchive/feature/pet/CompanionLayoutsTest.kt b/feature/pet/src/test/kotlin/com/elio/lifearchive/feature/pet/CompanionLayoutsTest.kt
+index adc894b..4f36063 100644
+--- a/feature/pet/src/test/kotlin/com/elio/lifearchive/feature/pet/CompanionLayoutsTest.kt
++++ b/feature/pet/src/test/kotlin/com/elio/lifearchive/feature/pet/CompanionLayoutsTest.kt
+@@ -150,4 +150,33 @@ class CompanionLayoutsTest {
+         assertEquals("Mao", selected)
+         compose.onNodeWithTag("pet-current-model").assertTextContains("Mao", substring = true)
+     }
++    @Test fun settingsShowsImportButtonAndShowsDeleteOnlyForImportedModel() {
++        var imports = 0
++        var deletedId = ""
++        val imported = ImportedLive2DModel("local-tororo", "Tororo", "/tmp/tororo", "Tororo.model3.json", 1L)
++        var currentId by mutableStateOf("Hiyori")
++        compose.setContent {
++            MaterialTheme {
++                CompanionSettings(
++                    CompanionState(
++                        profile = CompanionProfile(modelId = currentId),
++                        importedModels = listOf(imported),
++                    ),
++                    {}, {}, {}, {}, {},
++                    avatar = { Box(it) },
++                    onSelectModel = { currentId = it },
++                    onImportModel = { imports++ },
++                    onDeleteModel = { deletedId = it.id },
++                    modelNotice = "已导入「Tororo」并切换。",
++                )
++            }
++        }
++        compose.onNodeWithTag("pet-model-import").performScrollTo().performClick()
++        assertEquals(1, imports)
++        compose.onNodeWithTag("pet-model-delete").assertDoesNotExist()
++        compose.onNodeWithTag("pet-model-local-tororo").performScrollTo().performClick()
++        compose.onNodeWithTag("pet-model-delete").performScrollTo().performClick()
++        assertEquals("local-tororo", deletedId)
++        compose.onNodeWithTag("pet-model-notice").assertTextEquals("已导入「Tororo」并切换。")
++    }
+ }
+diff --git a/feature/pet/src/test/kotlin/com/elio/lifearchive/feature/pet/CompanionViewModelTest.kt b/feature/pet/src/test/kotlin/com/elio/lifearchive/feature/pet/CompanionViewModelTest.kt
+index 5e5fbcf..030226b 100644
+--- a/feature/pet/src/test/kotlin/com/elio/lifearchive/feature/pet/CompanionViewModelTest.kt
++++ b/feature/pet/src/test/kotlin/com/elio/lifearchive/feature/pet/CompanionViewModelTest.kt
+@@ -30,6 +30,26 @@ class CompanionViewModelTest {
+         }
+         override suspend fun setInAppVisible(visible: Boolean) {}
+         override suspend fun selectModel(modelId: String) { state.value = state.value.copy(profile = state.value.profile.copy(modelId = modelId)) }
++        override suspend fun importModelFromTree(treeUri: String): ImportedLive2DModel {
++            if (treeUri == "bad") throw IllegalArgumentException("未找到 .model3.json")
++            val imported = ImportedLive2DModel("local-1", "Tororo", "/tmp/local-1", "Tororo.model3.json", 1L)
++            state.value = state.value.copy(
++                profile = state.value.profile.copy(modelId = imported.id),
++                importedModels = state.value.importedModels + imported,
++            )
++            return imported
++        }
++        override suspend fun deleteImportedModel(modelId: String): Boolean {
++            val remaining = state.value.importedModels.filterNot { it.id == modelId }
++            val removed = remaining.size != state.value.importedModels.size
++            if (removed) {
++                state.value = state.value.copy(
++                    profile = state.value.profile.copy(modelId = DEFAULT_COMPANION_MODEL_ID),
++                    importedModels = remaining,
++                )
++            }
++            return removed
++        }
+         override suspend fun send(text: String, operationId: String): Boolean { sends++; sendGate.await(); return true }
+         override suspend fun retry(messageId: String) = false
+         override suspend fun cancel() {}
+@@ -121,4 +141,19 @@ class CompanionViewModelTest {
+             assertEquals("Ren", model.state.value.profile.modelId)
+         } finally { model.viewModelScope.cancel(); Dispatchers.resetMain() }
+     }
++    @Test fun importingAndDeletingLocalModelUpdatesStateAndNotice() = runTest {
++        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
++        val repo = Repository(); val model = CompanionViewModel(repo)
++        try {
++            runCurrent()
++            model.importModelFromTree("bad"); runCurrent()
++            assertEquals("未找到 .model3.json", model.modelNotice.value)
++            model.importModelFromTree("content://tree/tororo"); runCurrent()
++            assertEquals("local-1", model.state.value.profile.modelId)
++            assertEquals("已导入「Tororo」并切换。", model.modelNotice.value)
++            model.deleteImportedModel("local-1"); runCurrent()
++            assertEquals(DEFAULT_COMPANION_MODEL_ID, model.state.value.profile.modelId)
++            assertEquals("已移除本地导入模型。", model.modelNotice.value)
++        } finally { model.viewModelScope.cancel(); Dispatchers.resetMain() }
++    }
+ }
+-- 
+2.39.5
+
