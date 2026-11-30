@@ -4,6 +4,7 @@
 
 ## 计划与决策
 
+- [Life、见域与伙伴的运行时边界](architecture/three-domain-runtime.md)记录三域独立启动、跨域调用、任务归属和本次重构验收。
 - [整体功能版图与旧版迁移评估](plans/overall-feature-roadmap.md)：功能分类、既有分期映射及待确认的后期候选，不等于全部获准实现。
 - [第一期：Android 本地 Markdown 笔记](plans/phase-1-local-notes.md)
 - [一期补充：视频摘记助手](plans/phase-1-video-notes.md)：首页粘贴预览建笔记、四类含 YAML／大类标签／阅读标记规则的提示词、来源保留与备份兼容。

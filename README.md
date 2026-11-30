@@ -42,6 +42,7 @@
 | [AGENTS.md](AGENTS.md) | AI 与开发者协作规则 |
 | [docs/README.md](docs/README.md) | 文档索引与状态区分 |
 | [docs/architecture/](docs/architecture/README.md) | 数据约定与未来代码组织 |
+| [三域运行时边界](docs/architecture/three-domain-runtime.md) | Life、见域和伙伴的独立启动、跨域调用与恢复方式 |
 | [docs/design/](docs/design/README.md) | 设计依据和视觉资料归档 |
 | [docs/testing/](docs/testing/README.md) | 当前可执行检查与验证边界 |
 | [底座历史交接](docs/engineering/bootstrap-handoff.md) | 初始工具链、两个模块阶段的验证和接手边界 |
