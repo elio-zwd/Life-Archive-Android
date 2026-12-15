@@ -49,6 +49,8 @@
 
 ## 5. 验证与交付
 
+- 云端 Linux 日常开发优先用 [cloud/check](cloud/README.md#日常开发) 编译改动模块，提交后显式传模块目录。复用已有输出，避免每次 clean、重装环境或构建完整 APK。需要打包时用 `cloud/gradlew :app:assembleDebug`，发布验证另跑 Release。
+
 - 纯文档：核对路径、链接、UTF-8 编码和仓库事实，执行 `git diff --check`；有暂存改动时追加 `git diff --cached --check`。
 - 工具复制或变更：执行相关帮助命令和已有无设备测试，具体入口见 [验证说明](docs/testing/README.md)。不为检查自动安装环境或连接手机。
 - Android 构建入口为 `./gradlew.bat`，使用 JDK 17；架构检查、底层单测、Robolectric、构建与 Lint 命令见 [验证说明](docs/testing/README.md)。日常获得提交授权后，回读差异并做轻量检查即可提交，不等待完整构建和回归。GitHub Actions 隔日检查，提交后跟进失败；用户指定的验证仍须完成。无源码的单测任务 `NO-SOURCE` 不算单测通过。设备操作另需授权。
