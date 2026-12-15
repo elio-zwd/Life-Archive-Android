@@ -24,21 +24,42 @@ jobs:
   android:
     needs: calendar
     if: needs.calendar.outputs.run == 'yes'
-    runs-on: ubuntu-latest
+    # 24.04 镜像预装 Android SDK，避免每次检查重新下载。
+    runs-on: ubuntu-24.04
     timeout-minutes: 50
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: '24'
       - name: 准备 Android SDK
-        run: sdkmanager 'platforms;android-36' 'build-tools;35.0.0'
+        id: sdk
+        shell: bash
+        run: |
+          set -eu
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          ready() {
+            [[ -s "$sdk/platforms/android-36/android.jar" && -x "$sdk/build-tools/35.0.0/aapt2" ]]
+          }
+          if ! ready; then
+            manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+            if [[ ! -x "$manager" ]]; then
+              manager=$(command -v sdkmanager || find "$sdk/cmdline-tools" -name sdkmanager -executable | sort -V | tail -1)
+            fi
+            if [[ ! -x "$manager" ]]; then
+              echo "::error::Android SDK 组件不全，且在 $sdk/cmdline-tools 和 PATH 中找不到 sdkmanager"
+              exit 1
+            fi
+            "$manager" --sdk_root="$sdk" 'platforms;android-36' 'build-tools;35.0.0'
+          fi
+          ready || { echo '::error::缺少 Android 36 或 Build Tools 35.0.0'; exit 1; }
       - name: 架构、单测与 Android 编译
         shell: bash
         run: |
@@ -65,8 +86,16 @@ jobs:
         run: |
           bash gradlew -I cloud/linux.gradle --console=plain --continue \
             verifyCubismSdk :app:assembleDebug :app:assembleRelease 2>&1 | tee -a "$RUNNER_TEMP/check.log"
+      - name: 标明环境准备失败
+        if: failure() && (steps.sdk.outcome == 'failure' || steps.cubism.outcome == 'failure')
+        run: |
+          if [[ "${{ steps.sdk.outcome }}" == failure ]]; then
+            echo 'Android SDK 准备失败，请查看「准备 Android SDK」日志。尚未执行 Gradle 或检查 Cubism。' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Cubism 恢复失败，请查看「准备 Cubism」日志和文件访问权限。' >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: 分析失败任务
-        if: failure()
+        if: failure() && steps.sdk.outcome == 'success' && steps.cubism.outcome != 'failure'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
