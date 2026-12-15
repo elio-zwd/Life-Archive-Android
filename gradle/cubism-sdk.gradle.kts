@@ -7,7 +7,7 @@ val local = Properties().apply {
 }
 val sdkPath = providers.environmentVariable("CUBISM_SDK_DIR").orNull ?: local.getProperty("cubism.sdk.dir")
 // 架构检查和纯 JVM 单测无需专有 SDK。构建 Live2D 时仍须通过完整校验。
-val sdkDirectory = sdkPath?.let { file(it) } ?: layout.buildDirectory.dir("missing-cubism").get().asFile
+val sdkDirectory = sdkPath?.takeIf { it.isNotBlank() }?.let { file(it) } ?: layout.buildDirectory.dir("missing-cubism").get().asFile
 val sdkVersion = extensions.getByType<VersionCatalogsExtension>().named("libs").findVersion("cubism-java").get().requiredVersion
 val cubismSampleModels = listOf("Hiyori", "Haru", "Mao", "Mark", "Natori", "Ren", "Rice", "Wanko")
 extra["cubismSdkDirectory"] = sdkDirectory
