@@ -26,7 +26,7 @@ const server = http.createServer(async (request, response) => {
   response.writeHead(404); response.end();
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-const browser = await chromium.launch({headless:true});
+const browser = await chromium.launch({ executablePath: process.env.LIFE_ARCHIVE_BROWSER, headless: true });
 try {
   const page = await browser.newPage({viewport:{width:412,height:892}});
   const errors = [];

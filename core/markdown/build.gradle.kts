@@ -40,7 +40,9 @@ val readerAssets by tasks.registering(Exec::class) {
     dependsOn(installReader)
     workingDir(readerDirectory)
     commandLine("node", "sync-assets.mjs")
-    inputs.files(readerDirectory.file("package-lock.json"), readerDirectory.file("sync-assets.mjs"))
+    inputs.files(readerDirectory.file("package.json"), readerDirectory.file("package-lock.json"), readerDirectory.file("sync-assets.mjs"))
+        .withPathSensitivity(PathSensitivity.RELATIVE)
+    outputs.cacheIf { true }
     outputs.dir(layout.buildDirectory.dir("generated/readerAssets"))
 }
 tasks.matching { it.name.startsWith("merge") && it.name.endsWith("Assets") }.configureEach { dependsOn(readerAssets) }
