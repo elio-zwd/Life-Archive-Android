@@ -63,7 +63,7 @@ jobs:
         env:
           CUBISM_SDK_DIR: ${{ runner.temp }}/CubismSdkForJava
         run: |
-          bash gradlew -I cloud/linux.gradle --console=plain --continue '-Dorg.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8' \
+          bash gradlew -I cloud/linux.gradle --console=plain --continue \
             verifyCubismSdk :app:assembleDebug :app:assembleRelease 2>&1 | tee -a "$RUNNER_TEMP/check.log"
       - name: 分析失败任务
         if: failure()
