@@ -38,28 +38,38 @@ val allowedModules = mapOf(
 )
 tasks.register("checkArchitecture") {
     group = "verification"
+    val boundaries = allowedModules
+    // 配置阶段提取依赖信息，执行时只读取普通值和源文件。
+    val modules = subprojects.filter { it.buildFile.isFile }
+    val graph = modules.associate { p ->
+        p.path to p.configurations.flatMap { c ->
+            c.dependencies.withType<org.gradle.api.artifacts.ProjectDependency>().map { it.path }
+        }.filter { it != p.path }.toSet()
+    }
+    val pureModules = modules.filter { it.path.startsWith(":domain:") || it.path == ":core:document" }
+    val androidModules = pureModules.filter {
+        it.plugins.hasPlugin("com.android.library") || it.plugins.hasPlugin("com.android.application")
+    }.map { it.path }
+    val forbidden = pureModules.associate { p ->
+        p.path to p.configurations.flatMap { it.dependencies }.filter { dep ->
+            dep.group?.let { it.startsWith("androidx") || it.startsWith("com.android") || it.startsWith("com.google.dagger") } == true
+        }.map { it.toString() }
+    }
+    val sources = pureModules.map { it.fileTree("src").matching { include("**/*.kt") } }
     doLast {
-        val graph = subprojects.filter { it.buildFile.isFile }.associate { p ->
-            p.path to p.configurations.flatMap { c ->
-                c.dependencies.withType<org.gradle.api.artifacts.ProjectDependency>().map { it.path }
-            }.filter { it != p.path }.toSet()
+        check(androidModules.isEmpty()) { "纯 Kotlin 模块应用了 Android 插件：$androidModules" }
+        forbidden.forEach { (path, deps) -> check(deps.isEmpty()) { "$path 依赖了平台库 $deps" } }
+        sources.forEach { tree ->
+            tree.forEach { file ->
+                check(!Regex("(?m)^\\s*import\\s+(android\\.|androidx\\.|dagger\\.)").containsMatchIn(file.readText())) { "平台引用：$file" }
+            }
         }
         graph.forEach { (path, edges) ->
             if (path.startsWith(":feature:")) {
                 check(edges.none { it.startsWith(":data:") || it.startsWith(":feature:") }) { "$path 禁止依赖 data 或其他 feature：$edges" }
             }
-            val allowed = allowedModules[path] ?: error("请为 $path 明确声明依赖边界")
+            val allowed = boundaries[path] ?: error("请为 $path 明确声明依赖边界")
             check(edges.all { it in allowed || (path == ":app" && it.startsWith(":feature:")) }) { "$path 存在越界依赖：${edges - allowed}" }
-            if (path.startsWith(":domain:") || path == ":core:document") {
-                val p = project(path)
-                check(!p.plugins.hasPlugin("com.android.library") && !p.plugins.hasPlugin("com.android.application"))
-                p.configurations.flatMap { it.dependencies }.forEach { dep ->
-                    check(dep.group?.let { it.startsWith("androidx") || it.startsWith("com.android") || it.startsWith("com.google.dagger") } != true) { "$path 依赖了平台库 $dep" }
-                }
-                p.fileTree("src").matching { include("**/*.kt") }.forEach { file ->
-                    check(!Regex("(?m)^\\s*import\\s+(android\\.|androidx\\.|dagger\\.)").containsMatchIn(file.readText())) { "平台引用：$file" }
-                }
-            }
         }
         fun visit(node: String, stack: Set<String>) {
             check(node !in stack) { "循环依赖：$stack -> $node" }
