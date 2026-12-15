@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source cloud/env.sh
+unset CUBISM_DRIVE_ID
+exec bash ./gradlew -I cloud/linux.gradle --parallel --build-cache "$@"

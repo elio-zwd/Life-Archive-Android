@@ -1,0 +1,12 @@
+// 仅适配云端 Linux 命令；不改动仓库中的 Windows 构建入口。
+gradle.projectsEvaluated {
+    def markdown = gradle.rootProject.findProject(':core:markdown')
+    markdown.tasks.named('installReader', Exec).configure {
+        commandLine 'npm', 'ci', '--ignore-scripts', '--no-audit', '--no-fund', '--registry=https://registry.npmjs.org', '--replace-registry-host=always'
+    }
+    gradle.rootProject.allprojects {
+        tasks.withType(Test).configureEach {
+            systemProperty 'robolectric.dependency.repo.url', 'https://repo.maven.apache.org/maven2'
+        }
+    }
+}
