@@ -1,0 +1,73 @@
+name: Android 隔日检查
+on:
+  schedule:
+    # 北京时间 03:17。按连续天数判断，跨月也保持隔日。
+    - cron: '17 19 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  models: read
+
+jobs:
+  calendar:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.date.outputs.run }}
+    steps:
+      - id: date
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || (( $(date -u +%s) / 86400 % 2 == 0 )); then
+            echo 'run=yes' >> "$GITHUB_OUTPUT"
+          fi
+
+  android:
+    needs: calendar
+    if: needs.calendar.outputs.run == 'yes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: 准备 Android SDK
+        run: sdkmanager 'platforms;android-36' 'build-tools;35.0.0'
+      - name: 架构、单测与 Android 编译
+        shell: bash
+        run: |
+          bash gradlew -I cloud/linux.gradle --continue --console=plain checkArchitecture \
+            :core:document:test :core:backup:test :domain:notes:test :domain:sync:test :domain:jianyu:test \
+            :feature:editor:compileDebugKotlin :feature:jianyu:compileDebugKotlin 2>&1 | tee "$RUNNER_TEMP/check.log"
+      - name: 准备 Cubism
+        id: cubism
+        env:
+          CUBISM_DRIVE_ID: ${{ secrets.CUBISM_DRIVE_ID }}
+          CUBISM_SDK_DIR: ${{ runner.temp }}/CubismSdkForJava
+        run: |
+          if [[ -z "$CUBISM_DRIVE_ID" ]]; then
+            echo '未配置 CUBISM_DRIVE_ID，本次未验证 APK 和 Live2D。' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python3 cloud/restore_cubism.py
+          echo 'ready=yes' >> "$GITHUB_OUTPUT"
+      - name: 构建手机 Debug 与压缩 Release
+        if: steps.cubism.outputs.ready == 'yes'
+        shell: bash
+        env:
+          CUBISM_SDK_DIR: ${{ runner.temp }}/CubismSdkForJava
+        run: |
+          bash gradlew -I cloud/linux.gradle --console=plain --continue '-Dorg.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8' \
+            verifyCubismSdk :app:assembleDebug :app:assembleRelease 2>&1 | tee -a "$RUNNER_TEMP/check.log"
+      - name: 分析失败任务
+        if: failure()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 cloud/diagnose.py

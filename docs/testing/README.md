@@ -1,5 +1,17 @@
 # 当前验证方法
 
+## 构建与定期检查
+
+默认 APK 仅含 arm64-v8a。在 x86 或 x86_64 模拟器测试前，运行 `./gradlew.bat -PlifeAbi=emulator :app:assembleDebug :app:assembleDebugAndroidTest`。通用包选 `-PlifeAbi=universal`，涵盖 Cubism 支持的三种架构。Gradle 输出目录相同，切换架构会替换上一包。Windows 导出脚本为非默认包添加架构后缀。宠物验收脚本显式构建通用包以核对三套 JNI。
+
+配置缓存默认启用，同一组任务再次执行时检查日志中的 `Configuration cache entry reused`。可用 `--no-configuration-cache` 临时关闭。Release 包未签名时不能安装。发布前应对签名压缩包验证本地检索、Live2D、WebView 桥接、数据库升级和备份恢复。
+
+[隔日检查](../../.github/workflows/android-periodic.yml)只检查默认分支的定时快照或手动指定的版本，不监听 push 和 PR。每天北京时间 03:17 触发一次轻量日期判断，按 UTC 纪元日的奇偶隔日执行，跨月不重置。可从 Actions 手动运行。GitHub 可能延迟调度，公开仓库长期无活动时请确认定时任务仍启用。
+
+基础检查包括模块边界、五个 JVM 模块的测试和编辑器、见域界面编译。需检查完整 APK 时，在 GitHub 仓库 Settings → Secrets and variables → Actions 中设置仓库密钥 `CUBISM_DRIVE_ID`，值为已授权的 Google Drive ZIP 文件 ID，格式见[云端说明](../../cloud/README.md)。云环境变量不会同步到 GitHub。密钥缺失时摘要明确标注跳过 APK 检查。工作流不上传 SDK、APK、签名或测试数据。
+
+Gradle 失败时仅将任务名和异常类型提交给 GitHub Models，建议显示在 Actions 运行摘要中。需要仓库允许 Models 且有可用额度。AI 不写代码、不推送，诊断失败不会掩盖构建失败。设备验收、完整 Lint 与其他模块回归仍需按变更范围另行执行。
+
 ## 见域本地 Skill 检索
 
 PowerShell 7 下执行 `pwsh.exe -NoProfile -File .\tools\skill-knowledge\Build-LocalSkillIndex.ps1 -Verify`，核对固定权重、索引与原文校验值和 18 题本地检索样本。Android 单测检查设置往返、全文组包与单次提交。飞行模式耗时由目标机上的 `LocalSkillRetrievalDeviceTest` 单独记录。见[索引和交付说明](../engineering/jianyu-local-skill-retrieval.md)。

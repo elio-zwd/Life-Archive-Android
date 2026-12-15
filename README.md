@@ -82,6 +82,8 @@
 
 本机需要 JDK 17、Android SDK 36、Node.js 24/npm，浏览器测试使用 Windows Chrome/Edge。设置 `JAVA_HOME`，通过 `ANDROID_HOME` 或被忽略的 `local.properties` 指定 SDK。仓库根目录使用 PowerShell 7：
 
+默认打包小米 14 Ultra 使用的 ARM64 版本。Windows 的 `build.ps1` 与 `install.ps1` 支持 `-Abi phone`、`-Abi emulator`（x86 与 x86_64）及 `-Abi universal`（上述三种架构）。ARM64 模拟器使用 phone。Gradle 对应参数为 `-PlifeAbi=phone|emulator|universal`，每次选一个。Release 开启 R8 和资源压缩，请保留同次构建的 `app/build/outputs/mapping/release/mapping.txt` 以便还原堆栈。详见[构建与定期检查](docs/testing/README.md#构建与定期检查)。
+
 快速构建并导出 APK 到系统“图片”目录，或检查最新产物后覆盖安装到唯一在线设备：
 
 ```powershell
