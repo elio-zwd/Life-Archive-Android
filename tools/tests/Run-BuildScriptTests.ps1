@@ -126,6 +126,13 @@ try {
     Assert-True ([IO.File]::ReadAllText((Join-Path $fixture 'app/build.gradle.kts')) -ceq $original) '默认不修改版本'
     Assert-True (Test-Path -LiteralPath (Join-Path $fixture 'export with spaces/Life-Archive-0.2.6-debug.apk')) '从其他工作目录导出到带空格路径'
 
+    Assert-True ((Get-Content (Join-Path $fixture 'gradle-called.txt') -Raw).Contains('-PlifeAbi=phone')) '默认打包 ARM64'
+    foreach ($abi in @('emulator', 'universal')) {
+        $result = Invoke-Fixture $fixture @('-Abi', $abi)
+        Assert-True ($result.ExitCode -eq 0 -and (Get-Content (Join-Path $fixture 'gradle-called.txt') -Raw).Contains("-PlifeAbi=$abi")) "传递 $abi 架构"
+        Assert-True (Test-Path (Join-Path $fixture "export with spaces/Life-Archive-0.2.6-debug-$abi.apk")) '其他架构单独导出'
+    }
+
     $fixture = New-Fixture -Bom $true
     $versionFile = Join-Path $fixture 'app/build.gradle.kts'
     $original = [IO.File]::ReadAllText($versionFile)

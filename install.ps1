@@ -7,6 +7,8 @@
 复用同目录 build.ps1 的增量检查、构建和安装流程。
 已有 APK 最新时直接复用，过期则先构建；保留数据覆盖安装并核对设备版本。
 默认不修改版本号；多台在线设备须通过 -DeviceSerial 指定目标。
+.PARAMETER Abi
+phone（默认）用于 ARM64 真机，emulator 用于 x86 系列模拟器，universal 包含全部三种受支持架构。
 .EXAMPLE
 pwsh.exe -NoProfile -File .\install.ps1
 .EXAMPLE
@@ -22,6 +24,8 @@ param(
     [string]$OutputDir,
     [switch]$Release,
     [switch]$NoPause,
+    [ValidateSet('phone', 'emulator', 'universal')]
+    [string]$Abi = 'phone',
     [switch]$Help
 )
 

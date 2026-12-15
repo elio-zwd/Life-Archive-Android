@@ -13,11 +13,26 @@ android {
 
     defaultConfig {
         applicationId = "com.elio.lifearchive"
+        // 真机默认仅打包 ARM64。模拟器和通用包限于 Cubism Core 支持的架构。
+        ndk.abiFilters += when (val target = providers.gradleProperty("lifeAbi").orElse("phone").get()) {
+            "phone" -> setOf("arm64-v8a")
+            "emulator" -> setOf("x86", "x86_64")
+            "universal" -> setOf("arm64-v8a", "x86", "x86_64")
+            else -> error("无效的 lifeAbi=$target，请选择 phone、emulator 或 universal")
+        }
         minSdk = 26
         targetSdk = 36
         versionCode = 12
         versionName = "0.5.0-dev.2"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
     }
 
     compileOptions {

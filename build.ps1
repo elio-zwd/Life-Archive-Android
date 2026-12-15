@@ -11,6 +11,8 @@
 Release 未配置签名时导出 unsigned APK，不将其称为可安装的签名包。
 指定 -Install 时，先由 Gradle 增量检查并复用最新产物，再保留数据覆盖安装。
 不依赖版本号或 APK 修改时间判断源码是否已构建；多台在线设备须指定 -DeviceSerial。
+.PARAMETER Abi
+phone（默认）用于 ARM64 真机，emulator 用于 x86 系列模拟器，universal 包含全部三种受支持架构。
 .EXAMPLE
 pwsh.exe -NoProfile -File .\build.ps1
 .EXAMPLE
@@ -39,6 +41,8 @@ param(
     [string]$DeviceSerial,
     [string]$AdbPath,
     [switch]$NoPause,
+    [ValidateSet('phone', 'emulator', 'universal')]
+    [string]$Abi = 'phone',
     [switch]$Help
 )
 
@@ -101,7 +105,7 @@ try {
     if ($nextCode -lt 1) { throw 'versionCode 必须是正整数。' }
     $variant = if ($Release) { 'release' } else { 'debug' }
     $task = if ($Release) { ':app:assembleRelease' } else { ':app:assembleDebug' }
-    Write-Host "Life Archive · $variant · $currentName ($currentCode) → $nextName ($nextCode)" -ForegroundColor Cyan
+    Write-Host "Life Archive · $variant · $Abi · $currentName ($currentCode) → $nextName ($nextCode)" -ForegroundColor Cyan
     $installDescription = if ($Install) { '，然后保留数据覆盖安装到指定或唯一在线设备' } else { '' }
     if (-not $PSCmdlet.ShouldProcess($projectRoot, "按版本 $nextName ($nextCode) 增量检查／构建 $task，并导出 APK 到 $OutputDir$installDescription")) { exit 0 }
 
@@ -142,7 +146,7 @@ try {
     Write-Host '检查当前源码对应的 APK；Gradle 会复用最新产物，仅重建过期部分。' -ForegroundColor Gray
     Push-Location -LiteralPath $projectRoot
     try {
-        & $gradleWrapper $task '--console=plain'
+        & $gradleWrapper $task "-PlifeAbi=$($Abi.ToLowerInvariant())" '--console=plain'
         $gradleExit = $LASTEXITCODE
         if ($gradleExit -ne 0) { $exitCode = $gradleExit; throw "Gradle 编译失败，退出码：$gradleExit" }
     } finally { Pop-Location }
@@ -163,7 +167,8 @@ try {
     if (-not (Test-Path -LiteralPath $sourceApk -PathType Leaf)) { throw "构建完成但未找到 APK：$sourceApk" }
     $unsigned = $outputFile.EndsWith('-unsigned.apk', [StringComparison]::OrdinalIgnoreCase)
     $unsignedSuffix = if ($unsigned) { '-unsigned' } else { '' }
-    $destination = Join-Path $OutputDir "Life-Archive-$nextName-$variant$unsignedSuffix.apk"
+    $abiSuffix = if ($Abi -eq 'phone') { '' } else { '-' + $Abi.ToLowerInvariant() }
+    $destination = Join-Path $OutputDir "Life-Archive-$nextName-$variant$abiSuffix$unsignedSuffix.apk"
     New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
     if ([IO.Path]::GetFullPath($sourceApk) -ine [IO.Path]::GetFullPath($destination)) {
         Copy-Item -LiteralPath $sourceApk -Destination $destination -Force
