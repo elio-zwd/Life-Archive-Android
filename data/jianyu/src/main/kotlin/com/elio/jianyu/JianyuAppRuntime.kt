@@ -3,24 +3,13 @@ package com.elio.jianyu
 import android.content.Context
 import androidx.annotation.VisibleForTesting
 import com.elio.jianyu.audio.runtime.JianyuAudioRuntime
-import com.elio.jianyu.audio.runtime.createJianyuAudioRuntime
 import com.elio.jianyu.backup.BackupOperationGate
 import com.elio.jianyu.backup.BackupOperationGateRegistry
 import com.elio.jianyu.collaboration.IssueCollaborationCoordinator
-import com.elio.jianyu.collaboration.OfficialCollaborationSkillEligibility
 import com.elio.jianyu.domain.JianyuRepository
-import com.elio.jianyu.data.RoomJianyuRepository
 import com.elio.jianyu.data.RoundtableDatabase
-import com.elio.jianyu.execution.ExecutionContextBuilder
 import com.elio.jianyu.execution.ExecutionRunCoordinator
-import com.elio.jianyu.execution.AiExecutionNetworkGateway
-import com.elio.jianyu.execution.JianyuExecutionPersistenceGateway
-import com.elio.jianyu.execution.OfficialCatalogExecutionSkillResolver
-import com.elio.jianyu.network.AiManager
-import com.elio.jianyu.network.AiUseCase
-import com.elio.jianyu.network.GeminiEmbeddingTransport
 import com.elio.jianyu.lifecycle.JianyuLifecycleRuntime
-import com.elio.jianyu.lifecycle.createJianyuLifecycleRuntime
 import com.elio.jianyu.result.StageResultService
 import com.elio.jianyu.runtime.DatabaseMaintenanceOutcome
 import com.elio.jianyu.runtime.DatabaseMaintenanceStage
@@ -29,27 +18,18 @@ import com.elio.jianyu.runtime.JianyuRuntimeState
 import com.elio.jianyu.runtime.JianyuRuntimeUnavailableException
 import com.elio.jianyu.runtime.RuntimeLeaseRegistry
 import com.elio.jianyu.skill.catalog.OfficialSkillCatalogRuntimeResult
-import com.elio.jianyu.skill.catalog.createOfficialSkillCatalogRuntime
-import com.elio.jianyu.skill.knowledge.SkillKnowledgeAssetRepository
-import com.elio.jianyu.skill.knowledge.AndroidSkillKnowledgeAssetReader
 import com.elio.jianyu.skill.knowledge.ConversationSkillKnowledge
-import com.elio.jianyu.skill.knowledge.LocalSkillQueryEmbedder
-import com.elio.jianyu.skill.knowledge.SkillKnowledgeQueryEmbedder
 import com.elio.jianyu.skill.knowledge.SkillKnowledgeRepository
 import com.elio.jianyu.skill.knowledge.SkillKnowledgeRetrievalGateway
-import com.elio.jianyu.skill.knowledge.SkillKnowledgeRetriever
 import java.io.File
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 
@@ -74,15 +54,8 @@ data class JianyuAppRuntime(
  * 普通调用方应使用 [withRuntime] 或 UI 租约；闭库维护只能使用 [withDatabaseClosed]。
  */
 internal object JianyuAppRuntimeProvider {
-    private var localSkillEmbedder: LocalSkillQueryEmbedder? = null
-
-    @Synchronized
-    private fun skillEmbedder(assets: AndroidSkillKnowledgeAssetReader): LocalSkillQueryEmbedder =
-        localSkillEmbedder ?: LocalSkillQueryEmbedder(assets).also { localSkillEmbedder = it }
-
     private const val DATABASE_NAME = "jianyu_roundtable_database"
-
-    private val databaseScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val factory = JianyuRuntimeFactory(::registerRecovery)
     private val stateMonitor = Any()
     private val maintenanceMutex = Mutex()
     private val _state = MutableStateFlow<JianyuRuntimeState>(JianyuRuntimeState.Uninitialized)
@@ -230,13 +203,13 @@ internal object JianyuAppRuntimeProvider {
                 }
             } else {
                 withContext(NonCancellable) {
-                    closeDatabaseBestEffort(ready.runtime.database)
+                    factory.closeDatabaseBestEffort(ready.runtime.database)
                 }
             }
 
             val reopenedRuntimeResult = withContext(NonCancellable + Dispatchers.IO) {
                 runCatching {
-                    val candidate = create(
+                    val candidate = factory.create(
                         context = applicationContext,
                         recoverPendingOperations = false,
                     )
@@ -273,7 +246,7 @@ internal object JianyuAppRuntimeProvider {
             }
             if (afterReopenFailure != null) {
                 withContext(NonCancellable + Dispatchers.IO) {
-                    closeDatabaseBestEffort(reopenedRuntime.database)
+                    factory.closeDatabaseBestEffort(reopenedRuntime.database)
                 }
                 publishUnavailable(
                     generation = targetGeneration,
@@ -333,7 +306,7 @@ internal object JianyuAppRuntimeProvider {
 
             val reopenedRuntimeResult = withContext(NonCancellable + Dispatchers.IO) {
                 runCatching {
-                    createValidatedRuntime(context.applicationContext)
+                    factory.createValidatedRuntime(context.applicationContext)
                 }
             }
             val reopenedRuntime = reopenedRuntimeResult.getOrNull()
@@ -370,7 +343,7 @@ internal object JianyuAppRuntimeProvider {
             if (currentReady != null) {
                 leaseRegistry.awaitReleased(currentReady.generation)
                 awaitRecovery(currentReady.runtime.database)
-                closeDatabaseBestEffort(currentReady.runtime.database)
+                factory.closeDatabaseBestEffort(currentReady.runtime.database)
             }
             synchronized(stateMonitor) {
                 runtime = null
@@ -400,7 +373,7 @@ internal object JianyuAppRuntimeProvider {
                 -> throw JianyuRuntimeUnavailableException()
                 JianyuRuntimeState.Uninitialized -> {
                     val created = try {
-                        create(
+                        factory.create(
                             context = context,
                             recoverPendingOperations = true,
                         )
@@ -464,153 +437,12 @@ internal object JianyuAppRuntimeProvider {
         }
     }
 
-    private fun createValidatedRuntime(context: Context): JianyuAppRuntime {
-        val candidate = create(
-            context = context,
-            // 显式重试也是重新公开数据的入口，须先处理遗留替换日志。
-            // 只有同一次维护内的候选重开允许跳过恢复，交给其 afterReopen 核对。
-            recoverPendingOperations = true,
-        )
-        try {
-            validateRuntimeHealth(candidate)
-            return candidate
-        } catch (error: Throwable) {
-            closeDatabaseBestEffort(candidate.database)
-            throw error
-        }
-    }
-
-    private fun validateRuntimeHealth(candidate: JianyuAppRuntime) {
-        candidate.database.openHelper.writableDatabase
-            .query("SELECT 1")
-            .use { cursor -> check(cursor.moveToFirst()) { "database_minimal_query_failed" } }
-        candidate.database.openHelper.writableDatabase
-            .query("PRAGMA foreign_key_check")
-            .use { cursor -> check(cursor.count == 0) { "database_foreign_key_check_failed" } }
-    }
-
-    private fun closeDatabaseBestEffort(database: RoundtableDatabase) {
-        runCatching {
-            RoundtableDatabase.closeAndClear(database)
-        }.onFailure {
-            runCatching {
-                if (database.isOpen) {
-                    database.close()
-                }
+    private fun registerRecovery(database: RoundtableDatabase, recoveryJob: Job) {
+        synchronized(stateMonitor) {
+            recoveryJobs[database] = recoveryJob
+            if (recoveryJob.isCompleted) {
+                recoveryJobs.remove(database)
             }
-        }
-    }
-
-    private fun create(
-        context: Context,
-        recoverPendingOperations: Boolean,
-    ): JianyuAppRuntime {
-        if (recoverPendingOperations) com.elio.jianyu.backup.complete.CompleteTransferRecovery.recover(context)
-        val catalogRuntimeResult = createOfficialSkillCatalogRuntime(context)
-        val database = RoundtableDatabase.getDatabase(
-            context = context,
-            scope = databaseScope,
-        )
-        BackupOperationGateRegistry.register(database, BackupOperationGate.forContext(context))
-        try {
-            val repository = when (catalogRuntimeResult) {
-                is OfficialSkillCatalogRuntimeResult.Success -> RoomJianyuRepository(
-                    database = database,
-                    officialSkillIdValidator = catalogRuntimeResult.runtime.validator,
-                )
-                is OfficialSkillCatalogRuntimeResult.Failure -> RoomJianyuRepository(
-                    database = database,
-                )
-            }
-            val skillAssets = AndroidSkillKnowledgeAssetReader(context)
-            val skillKnowledgeRepository = SkillKnowledgeAssetRepository(skillAssets)
-            val cloudEmbedder = SkillKnowledgeQueryEmbedder { sessionId, input, onAttemptStarted ->
-                GeminiEmbeddingTransport.embedQuery(context, sessionId, input, onAttemptStarted)
-            }
-            val skillKnowledgeRetriever = SkillKnowledgeRetriever(
-                repository = skillKnowledgeRepository,
-                embedder = cloudEmbedder,
-            )
-            val conversationSkillKnowledge = ConversationSkillKnowledge(
-                cloudRepository = skillKnowledgeRepository, cloudEmbedder = cloudEmbedder,
-                localRepository = SkillKnowledgeAssetRepository(skillAssets, localIndex = true),
-                localEmbedder = skillEmbedder(skillAssets),
-            )
-            var collaborationCoordinator: IssueCollaborationCoordinator? = null
-            val executionCoordinator = when (catalogRuntimeResult) {
-                is OfficialSkillCatalogRuntimeResult.Success -> {
-                    val skillResolver = OfficialCatalogExecutionSkillResolver(
-                        context = context,
-                        catalog = catalogRuntimeResult.runtime.catalog,
-                        executionEligibility = catalogRuntimeResult.runtime.executionEligibility,
-                    )
-                    ExecutionRunCoordinator(
-                        persistence = JianyuExecutionPersistenceGateway(repository),
-                        skillResolver = skillResolver,
-                        networkGateway = AiExecutionNetworkGateway(context),
-                        skillKnowledgeRetriever = skillKnowledgeRetriever,
-                        contextBuilder = ExecutionContextBuilder(),
-                        modelIdResolver = {
-                            AiManager.configuration(context).configuration.value
-                                .modelFor(AiUseCase.ISSUE_EXECUTION)
-                                .modelId
-                        },
-                    ).also { coordinator ->
-                        collaborationCoordinator = IssueCollaborationCoordinator(
-                            repository = repository,
-                            executionCoordinator = coordinator,
-                            integratorResolver = skillResolver,
-                            eligibility = OfficialCollaborationSkillEligibility(
-                                catalog = catalogRuntimeResult.runtime.catalog,
-                                executionEligibility = catalogRuntimeResult.runtime.executionEligibility,
-                            ),
-                            modelIdResolver = {
-                                AiManager.configuration(context).configuration.value
-                                    .modelFor(AiUseCase.ISSUE_EXECUTION)
-                                    .modelId
-                            },
-                        )
-                    }
-                }
-                is OfficialSkillCatalogRuntimeResult.Failure -> null
-            }
-            val audioRuntime = createJianyuAudioRuntime(context, database)
-            val lifecycleRuntime = createJianyuLifecycleRuntime(
-                context = context,
-                database = database,
-                repository = repository,
-                audioRuntime = audioRuntime,
-                executionCoordinator = executionCoordinator,
-                collaborationCoordinator = collaborationCoordinator,
-            )
-            if (recoverPendingOperations) {
-                lateinit var recoveryJob: Job
-                recoveryJob = databaseScope.launch {
-                    lifecycleRuntime.purgeCoordinator.recoverPendingOperations()
-                }
-                synchronized(stateMonitor) {
-                    recoveryJobs[database] = recoveryJob
-                    if (recoveryJob.isCompleted) {
-                        recoveryJobs.remove(database)
-                    }
-                }
-            }
-            return JianyuAppRuntime(
-                repository = repository,
-                officialSkillCatalogRuntimeResult = catalogRuntimeResult,
-                executionCoordinator = executionCoordinator,
-                collaborationCoordinator = collaborationCoordinator,
-                skillKnowledgeRepository = skillKnowledgeRepository,
-                skillKnowledgeRetriever = skillKnowledgeRetriever,
-                conversationSkillKnowledge = conversationSkillKnowledge,
-                stageResultService = StageResultService(repository),
-                audioRuntime = audioRuntime,
-                lifecycleRuntime = lifecycleRuntime,
-                database = database,
-            )
-        } catch (error: Throwable) {
-            closeDatabaseBestEffort(database)
-            throw error
         }
     }
 
