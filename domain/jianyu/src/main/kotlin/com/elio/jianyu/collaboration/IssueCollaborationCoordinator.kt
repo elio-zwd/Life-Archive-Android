@@ -1,13 +1,8 @@
 package com.elio.jianyu.collaboration
 
-import com.elio.jianyu.domain.AppendDomainMessageCommand
-import com.elio.jianyu.domain.ContextUsageSnapshot
-import com.elio.jianyu.domain.ContextUsageWriteSet
 import com.elio.jianyu.domain.CreateCollaborationRetryCommand
 import com.elio.jianyu.domain.CreateCrossDiscussionResponseCommand
 import com.elio.jianyu.domain.CreateCrossDiscussionSynthesisCommand
-import com.elio.jianyu.domain.CreateDirectedInteractionCommand
-import com.elio.jianyu.domain.CreateStandardInteractionCommand
 import com.elio.jianyu.domain.CrossDiscussionSessionEntity
 import com.elio.jianyu.domain.CrossDiscussionStatus
 import com.elio.jianyu.domain.ExecutionHistoryScope
@@ -19,20 +14,15 @@ import com.elio.jianyu.domain.ExecutionRuntimeSnapshot
 import com.elio.jianyu.domain.IssueRecoverySnapshot
 import com.elio.jianyu.domain.JianyuRepository
 import com.elio.jianyu.domain.RepositoryError
-import com.elio.jianyu.domain.RepositoryResult
 import com.elio.jianyu.domain.StageCollaborationSnapshot
 import com.elio.jianyu.domain.TransitionCrossDiscussionCommand
 import com.elio.jianyu.domain.closeExecutionBudget
 import com.elio.jianyu.domain.createCollaborationRetry
 import com.elio.jianyu.domain.createCrossDiscussionResponse
 import com.elio.jianyu.domain.createCrossDiscussionSynthesis
-import com.elio.jianyu.domain.createDirectedInteraction
-import com.elio.jianyu.domain.createStandardInteraction
 import com.elio.jianyu.domain.getExecutionRuntime
 import com.elio.jianyu.domain.getStageCollaboration
 import com.elio.jianyu.domain.transitionCrossDiscussion
-import com.elio.jianyu.execution.ExecutionContextContribution
-import com.elio.jianyu.execution.ExecutionContextGate
 import com.elio.jianyu.execution.ExecutionPreparedRunCommand
 import com.elio.jianyu.execution.ExecutionRunCoordinator
 import com.elio.jianyu.execution.ExecutionSkillResolver
@@ -89,6 +79,10 @@ class IssueCollaborationCoordinator(
     private val clock: CollaborationClock = SystemCollaborationClock,
     private val modelIdResolver: (String) -> String = { requestedModel -> requestedModel },
 ) {
+    private val followUps = CollaborationFollowUps(
+        repository, executionCoordinator, eligibility, modelIdResolver, ::recover,
+    )
+
     suspend fun recover(
         issueId: String,
         stageId: String,
@@ -106,242 +100,11 @@ class IssueCollaborationCoordinator(
         )
     }
 
-    suspend fun startStandardFollowUp(
-        request: StandardFollowUpRequest,
-    ): CollaborationExecutionResult {
-        val snapshot = recover(request.issueId, request.stageId)
-        if (snapshot.issue.core.currentStage?.id != request.stageId) {
-            throw CollaborationStateException("historical_stage_read_only")
-        }
-        val ids = CollaborationOperationIds.standard(request.operationId)
-        existingStandardRuntime(ids.runId)?.let { existing ->
-            return resumeStandardFollowUp(
-                request = request,
-                snapshot = snapshot,
-                runtime = existing,
-                ids = ids,
-            )
-        }
-        val roster = snapshot.roster
-        val executable = roster?.participants.orEmpty()
-            .map { it.sourceId }
-            .filterTo(mutableSetOf(), eligibility::isExecutable)
-        requireValid(StandardFollowUpPolicy.validate(roster, executable))
-        val currentRoster = requireNotNull(roster)
-        val usage = rebindUsage(
-            request.context.usage,
-            request.issueId,
-            request.stageId,
-            ids.runId,
-            request.userConfirmedAt,
-        )
-        requireContext(request.context.contributions, usage)
-        val participants = currentRoster.participants
-            .sortedBy { it.position }
-            .mapIndexed { index, source ->
-                source.copy(
-                    id = "${ids.runId}-participant-$index",
-                    runId = ids.runId,
-                    position = index,
-                    createdAt = request.userConfirmedAt,
-                )
-            }
-        val run = ExecutionRunEntity(
-            id = ids.runId,
-            issueId = request.issueId,
-            stageId = request.stageId,
-            triggerMessageId = ids.userMessageId,
-            idempotencyKey = ids.idempotencyKey,
-            createdAt = request.userConfirmedAt,
-            updatedAt = request.userConfirmedAt,
-            runKind = ExecutionRunKind.STANDARD,
-            historyScope = ExecutionHistoryScope.FULL_STAGE,
-            actualModelId = modelIdResolver(request.model),
-            actualThinkingLevel = ExecutionThinkingPolicyResolver.resolve(
-                snapshot.issue.core.issue.defaultThinkingPolicy,
-                request.thinkingOverride,
-                ExecutionRunKind.STANDARD,
-            ).level,
-            thinkingLevelSource = ExecutionThinkingPolicyResolver.resolve(
-                snapshot.issue.core.issue.defaultThinkingPolicy,
-                request.thinkingOverride,
-                ExecutionRunKind.STANDARD,
-            ).source,
-        )
-        val created = repository.createStandardInteraction(
-            CreateStandardInteractionCommand(
-                userMessage = userMessage(
-                    messageId = ids.userMessageId,
-                    issueId = request.issueId,
-                    stageId = request.stageId,
-                    text = request.question,
-                    timestamp = request.userConfirmedAt,
-                    roundIndex = request.roundIndex,
-                    sessionTitle = snapshot.issue.core.issue.title,
-                ),
-                run = run,
-                participants = participants,
-                budget = request.budget,
-                contextUsage = usage,
-            ),
-        ).valueOrThrow()
-        val executed = executionCoordinator.startPrepared(
-            ExecutionPreparedRunCommand(
-                runId = created.runtime.run.id,
-                issueId = request.issueId,
-                stageId = request.stageId,
-                currentUserInput = request.question,
-                roundIndex = request.roundIndex,
-                userConfirmedAt = request.userConfirmedAt,
-                model = request.model,
-                searchMode = request.searchMode,
-                contributions = request.context.contributions,
-            ),
-        )
-        return CollaborationExecutionResult(executed.runtime)
-    }
+    suspend fun startStandardFollowUp(request: StandardFollowUpRequest): CollaborationExecutionResult =
+        followUps.startStandardFollowUp(request)
 
-    private suspend fun existingStandardRuntime(runId: String): ExecutionRuntimeSnapshot? =
-        when (val result = repository.getExecutionRuntime(runId)) {
-            is RepositoryResult.Success -> result.value
-            is RepositoryResult.Failure -> when (result.error) {
-                is RepositoryError.NotFound -> null
-                else -> throw CollaborationRepositoryException(result.error)
-            }
-        }
-
-    private suspend fun resumeStandardFollowUp(
-        request: StandardFollowUpRequest,
-        snapshot: IssueCollaborationSnapshot,
-        runtime: ExecutionRuntimeSnapshot,
-        ids: StandardOperationIds,
-    ): CollaborationExecutionResult {
-        val run = runtime.run
-        val trigger = snapshot.issue.core.messages.singleOrNull { it.id == run.triggerMessageId }
-        val replayMatches = run.id == ids.runId &&
-            run.issueId == request.issueId &&
-            run.stageId == request.stageId &&
-            run.idempotencyKey == ids.idempotencyKey &&
-            run.triggerMessageId == ids.userMessageId &&
-            run.runKind == ExecutionRunKind.STANDARD &&
-            run.historyScope == ExecutionHistoryScope.FULL_STAGE &&
-            run.parentRunId == null &&
-            run.retryOfRunId == null &&
-            run.discussionId == null &&
-            trigger != null &&
-            trigger.issueId == request.issueId &&
-            trigger.stageId == request.stageId &&
-            trigger.senderId == "user" &&
-            trigger.text == request.question
-        if (!replayMatches) {
-            throw CollaborationStateException("standard_replay_conflict")
-        }
-        val contributions = repository.listRunContextUsage(run.id)
-            .valueOrThrow()
-            .map { snapshot ->
-                toContribution(snapshot)
-                    ?: throw CollaborationStateException("standard_replay_context_unavailable")
-            }
-        val executed = executionCoordinator.startPrepared(
-            ExecutionPreparedRunCommand(
-                runId = run.id,
-                issueId = run.issueId,
-                stageId = run.stageId,
-                currentUserInput = requireNotNull(trigger).text,
-                roundIndex = trigger.roundIndex,
-                userConfirmedAt = run.createdAt,
-                model = request.model,
-                searchMode = request.searchMode,
-                contributions = contributions,
-            ),
-        )
-        return CollaborationExecutionResult(executed.runtime)
-    }
-
-    suspend fun startDirected(
-        request: DirectedResponseRequest,
-    ): CollaborationExecutionResult {
-        val snapshot = recover(request.issueId, request.stageId)
-        val validation = DirectedResponsePolicy.validate(
-            roster = snapshot.roster,
-            selectedSkillIds = listOf(request.selectedSkillId),
-            executableSkillIds = setOfNotNull(
-                request.selectedSkillId.takeIf(eligibility::isExecutable),
-            ),
-        )
-        requireValid(validation)
-        val ids = CollaborationOperationIds.directed(request.operationId)
-        val usage = rebindUsage(
-            request.context.usage,
-            request.issueId,
-            request.stageId,
-            ids.runId,
-            request.userConfirmedAt,
-        )
-        requireContext(request.context.contributions, usage)
-        val source = requireNotNull(snapshot.roster)
-            .participants.single { it.sourceId == request.selectedSkillId }
-        val participant = source.copy(
-            id = "${ids.runId}-participant-0",
-            runId = ids.runId,
-            position = 0,
-            createdAt = request.userConfirmedAt,
-        )
-        val run = ExecutionRunEntity(
-            id = ids.runId,
-            issueId = request.issueId,
-            stageId = request.stageId,
-            triggerMessageId = ids.userMessageId,
-            idempotencyKey = ids.idempotencyKey,
-            createdAt = request.userConfirmedAt,
-            updatedAt = request.userConfirmedAt,
-            runKind = ExecutionRunKind.DIRECTED_RESPONSE,
-            historyScope = historyScope(request.context.selectedMessageIds),
-            actualModelId = modelIdResolver(request.model),
-            actualThinkingLevel = ExecutionThinkingPolicyResolver.resolve(
-                snapshot.issue.core.issue.defaultThinkingPolicy,
-                request.thinkingOverride,
-                ExecutionRunKind.DIRECTED_RESPONSE,
-            ).level,
-            thinkingLevelSource = ExecutionThinkingPolicyResolver.resolve(
-                snapshot.issue.core.issue.defaultThinkingPolicy,
-                request.thinkingOverride,
-                ExecutionRunKind.DIRECTED_RESPONSE,
-            ).source,
-        )
-        val created = repository.createDirectedInteraction(
-            CreateDirectedInteractionCommand(
-                userMessage = userMessage(
-                    messageId = ids.userMessageId,
-                    issueId = request.issueId,
-                    stageId = request.stageId,
-                    text = request.question,
-                    timestamp = request.userConfirmedAt,
-                    roundIndex = request.roundIndex,
-                    sessionTitle = snapshot.issue.core.issue.title,
-                ),
-                run = run,
-                participant = participant,
-                budget = request.budget,
-                contextUsage = usage,
-                selectedMessageIds = request.context.selectedMessageIds,
-            ),
-        ).valueOrThrow()
-        val executed = executionCoordinator.startPrepared(
-            ExecutionPreparedRunCommand(
-                runId = created.runtime.run.id,
-                issueId = request.issueId,
-                stageId = request.stageId,
-                currentUserInput = request.question,
-                roundIndex = request.roundIndex,
-                userConfirmedAt = request.userConfirmedAt,
-                model = request.model,
-                searchMode = request.searchMode,
-                contributions = request.context.contributions,
-            ),
-        )
-        return CollaborationExecutionResult(executed.runtime)
-    }
+    suspend fun startDirected(request: DirectedResponseRequest): CollaborationExecutionResult =
+        followUps.startDirected(request)
 
     suspend fun startCrossDiscussion(
         request: CrossDiscussionRequest,
@@ -356,18 +119,18 @@ class IssueCollaborationCoordinator(
             integratorSkillId = SynthesisSkillEligibilityPolicy.DEFAULT_INTEGRATOR_SKILL_ID,
             integratorExecutable = integratorValidation.valid,
         )
-        requireValid(validation)
-        requireValid(integratorValidation)
+        CollaborationInputs.requireValid(validation)
+        CollaborationInputs.requireValid(integratorValidation)
 
         val ids = CollaborationOperationIds.crossResponse(request.operationId)
-        val usage = rebindUsage(
+        val usage = CollaborationInputs.rebindUsage(
             request.context.usage,
             request.issueId,
             request.stageId,
             ids.runId,
             request.userConfirmedAt,
         )
-        requireContext(request.context.contributions, usage)
+        CollaborationInputs.requireContext(request.context.contributions, usage)
         val selectedIds = request.selectedSkillIds.toSet()
         val participants = requireNotNull(snapshot.roster)
             .participants
@@ -391,7 +154,7 @@ class IssueCollaborationCoordinator(
             updatedAt = request.userConfirmedAt,
             runKind = ExecutionRunKind.CROSS_DISCUSSION_RESPONSE,
             discussionId = ids.discussionId,
-            historyScope = historyScope(request.context.selectedMessageIds),
+            historyScope = CollaborationInputs.historyScope(request.context.selectedMessageIds),
             actualModelId = modelIdResolver(request.model),
             actualThinkingLevel = ExecutionThinkingPolicyResolver.resolve(
                 snapshot.issue.core.issue.defaultThinkingPolicy,
@@ -418,7 +181,7 @@ class IssueCollaborationCoordinator(
         )
         val created = repository.createCrossDiscussionResponse(
             CreateCrossDiscussionResponseCommand(
-                userMessage = userMessage(
+                userMessage = CollaborationInputs.userMessage(
                     messageId = ids.userMessageId,
                     issueId = request.issueId,
                     stageId = request.stageId,
@@ -492,7 +255,7 @@ class IssueCollaborationCoordinator(
         ) {
             throw CollaborationStateException("cross_discussion_not_ready_for_synthesis")
         }
-        requireValid(eligibility.validateIntegrator())
+        CollaborationInputs.requireValid(eligibility.validateIntegrator())
         val ids = CollaborationOperationIds.crossSynthesis(request.operationId)
         val integrator = integratorResolver.resolve(
             runId = ids.runId,
@@ -504,14 +267,14 @@ class IssueCollaborationCoordinator(
             ),
             createdAt = request.userConfirmedAt,
         ).single()
-        val usage = rebindUsage(
+        val usage = CollaborationInputs.rebindUsage(
             request.context.usage,
             request.issueId,
             request.stageId,
             ids.runId,
             request.userConfirmedAt,
         )
-        requireContext(request.context.contributions, usage)
+        CollaborationInputs.requireContext(request.context.contributions, usage)
         val responseRun = repository.getExecutionRuntime(session.responseRunId).valueOrThrow().run
         val run = ExecutionRunEntity(
             id = ids.runId,
@@ -584,7 +347,7 @@ class IssueCollaborationCoordinator(
         ).valueOrThrow()
         val contributions = repository.listRunContextUsage(created.runtime.run.id)
             .valueOrThrow()
-            .mapNotNull(::toContribution)
+            .mapNotNull(CollaborationInputs::toContribution)
         val executed = executionCoordinator.startPrepared(
             ExecutionPreparedRunCommand(
                 runId = created.runtime.run.id,
@@ -697,98 +460,6 @@ class IssueCollaborationCoordinator(
         ).valueOrThrow()
     }
 
-    private fun userMessage(
-        messageId: Long,
-        issueId: String,
-        stageId: String,
-        text: String,
-        timestamp: Long,
-        roundIndex: Int,
-        sessionTitle: String,
-    ) = AppendDomainMessageCommand(
-        messageId = messageId,
-        issueId = issueId,
-        stageId = stageId,
-        executionRunId = null,
-        participantSnapshotId = null,
-        senderId = "user",
-        senderName = "你",
-        avatar = "我",
-        text = text,
-        timestamp = timestamp,
-        isPending = false,
-        roundIndex = roundIndex,
-        compatibilitySessionTitle = sessionTitle,
-    )
-
-    private fun historyScope(messageIds: List<Long>): ExecutionHistoryScope =
-        if (messageIds.isEmpty()) ExecutionHistoryScope.NO_HISTORY
-        else ExecutionHistoryScope.EXPLICIT_MESSAGES
-
-    private fun rebindUsage(
-        source: ContextUsageWriteSet,
-        issueId: String,
-        stageId: String,
-        runId: String,
-        createdAt: Long,
-    ): ContextUsageWriteSet = ContextUsageWriteSet(
-        materials = source.materials.mapIndexed { index, usage ->
-            usage.copy(
-                id = "$runId-material-usage-$index",
-                issueId = issueId,
-                stageId = stageId,
-                runId = runId,
-                createdAt = createdAt,
-            )
-        },
-        personalContexts = source.personalContexts.mapIndexed { index, usage ->
-            usage.copy(
-                id = "$runId-personal-usage-$index",
-                issueId = issueId,
-                stageId = stageId,
-                runId = runId,
-                createdAt = createdAt,
-            )
-        },
-        skillKnowledge = source.skillKnowledge.mapIndexed { index, usage ->
-            usage.copy(
-                id = "$runId-skill-knowledge-usage-$index",
-                issueId = issueId,
-                stageId = stageId,
-                runId = runId,
-                createdAt = createdAt,
-            )
-        },
-        sourceExpectations = source.sourceExpectations,
-    )
-
-    private fun requireContext(
-        contributions: List<ExecutionContextContribution>,
-        usage: ContextUsageWriteSet,
-    ) {
-        ExecutionContextGate.validate(contributions, usage)?.let { failure ->
-            throw CollaborationStateException(failure.code.storageValue)
-        }
-    }
-
-    private fun requireValid(result: CollaborationValidationResult) {
-        if (!result.valid) throw CollaborationStateException(result.code.name.lowercase())
-    }
-
-    private fun toContribution(snapshot: ContextUsageSnapshot): ExecutionContextContribution? {
-        val content = snapshot.content ?: return null
-        val hash = snapshot.contentHash ?: return null
-        return ExecutionContextContribution(
-            sourceId = snapshot.sourceId ?: "snapshot-${hash.take(20)}",
-            sourceType = snapshot.sourceType.storageValue,
-            content = content,
-            contentHash = hash,
-            userConfirmedAt = snapshot.userConfirmedAt,
-            networkAllowed = snapshot.networkAllowed,
-            sensitive = snapshot.sensitive,
-        )
-    }
-
     private fun parseIds(value: String): List<String> = runCatching {
         Json.decodeFromString<List<String>>(value)
     }.getOrDefault(emptyList())
@@ -808,8 +479,3 @@ class CollaborationStateException(
 class CollaborationRepositoryException(
     val error: RepositoryError,
 ) : IllegalStateException("Collaboration repository operation failed")
-
-private fun <T> RepositoryResult<T>.valueOrThrow(): T = when (this) {
-    is RepositoryResult.Success -> value
-    is RepositoryResult.Failure -> throw CollaborationRepositoryException(error)
-}

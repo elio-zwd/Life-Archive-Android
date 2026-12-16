@@ -1,7 +1,6 @@
 package com.elio.jianyu.data
 
 import com.elio.jianyu.domain.*
-
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
@@ -15,7 +14,7 @@ internal class CollaborationRepositoryComponent(
     ): RepositoryResult<CollaborationStartResult> = transactions.collaborationTransaction(
         "create_standard_interaction",
     ) {
-        validateUserMessage(command.userMessage, command.run)
+        CollaborationValidation.validateUserMessage(command.userMessage, command.run)
 
         val existingRun = core.getExecutionRunByIdempotencyKey(command.run.idempotencyKey)
         if (existingRun != null) {
@@ -29,7 +28,7 @@ internal class CollaborationRepositoryComponent(
             if (
                 existing != null &&
                 existingMessage != null &&
-                messageMatches(existingMessage, command.userMessage) &&
+                CollaborationValidation.messageMatches(existingMessage, command.userMessage) &&
                 usage.isEmpty()
             ) {
                 return@collaborationTransaction RepositoryResult.Success(
@@ -46,7 +45,7 @@ internal class CollaborationRepositoryComponent(
         validateStageAndActiveRun(command.run)?.let {
             return@collaborationTransaction RepositoryResult.Failure(it)
         }
-        validateContextUsage(command.run, command.contextUsage)?.let {
+        CollaborationValidation.validateContextUsage(command.run, command.contextUsage)?.let {
             return@collaborationTransaction RepositoryResult.Failure(it)
         }
 
@@ -67,11 +66,11 @@ internal class CollaborationRepositoryComponent(
     ): RepositoryResult<CollaborationStartResult> = transactions.collaborationTransaction(
         "create_directed_interaction",
     ) {
-        validateUserMessage(command.userMessage, command.run)
+        CollaborationValidation.validateUserMessage(command.userMessage, command.run)
         require(command.run.discussionId == null)
         require(command.run.parentRunId == null)
         require(command.run.retryOfRunId == null)
-        require(command.run.historyScope == historyScopeFor(command.selectedMessageIds))
+        require(command.run.historyScope == CollaborationValidation.historyScopeFor(command.selectedMessageIds))
 
         loadIdempotentRuntime(command.run, listOf(command.participant), command.contextUsage)
             ?.let { existing ->
@@ -79,8 +78,8 @@ internal class CollaborationRepositoryComponent(
                 val usage = collaboration.getMessageUsageSnapshotsForRun(existing.run.id)
                 if (
                     existingMessage != null &&
-                    messageMatches(existingMessage, command.userMessage) &&
-                    messageUsageMatches(usage, command.run, command.selectedMessageIds)
+                    CollaborationValidation.messageMatches(existingMessage, command.userMessage) &&
+                    CollaborationValidation.messageUsageMatches(usage, command.run, command.selectedMessageIds)
                 ) {
                     return@collaborationTransaction RepositoryResult.Success(
                         CollaborationStartResult(existing, messageUsage = usage),
@@ -96,7 +95,7 @@ internal class CollaborationRepositoryComponent(
         validateStageAndActiveRun(command.run)?.let {
             return@collaborationTransaction RepositoryResult.Failure(it)
         }
-        validateContextUsage(command.run, command.contextUsage)?.let {
+        CollaborationValidation.validateContextUsage(command.run, command.contextUsage)?.let {
             return@collaborationTransaction RepositoryResult.Failure(it)
         }
 
@@ -127,10 +126,10 @@ internal class CollaborationRepositoryComponent(
     ): RepositoryResult<CollaborationStartResult> = transactions.collaborationTransaction(
         "create_cross_discussion_response",
     ) {
-        validateUserMessage(command.userMessage, command.run)
+        CollaborationValidation.validateUserMessage(command.userMessage, command.run)
         require(command.run.parentRunId == null)
         require(command.run.retryOfRunId == null)
-        require(command.run.historyScope == historyScopeFor(command.selectedMessageIds))
+        require(command.run.historyScope == CollaborationValidation.historyScopeFor(command.selectedMessageIds))
         require(command.session.status == CrossDiscussionStatus.RESPONDING)
         require(command.session.synthesisRunId == null)
         require(command.session.integratorSkillId == "meeting-to-action")
@@ -150,8 +149,8 @@ internal class CollaborationRepositoryComponent(
                 existingRuntime != null &&
                 existingSession == command.session &&
                 existingMessage != null &&
-                messageMatches(existingMessage, command.userMessage) &&
-                messageUsageMatches(usage, command.run, command.selectedMessageIds)
+                CollaborationValidation.messageMatches(existingMessage, command.userMessage) &&
+                CollaborationValidation.messageUsageMatches(usage, command.run, command.selectedMessageIds)
             ) {
                 return@collaborationTransaction RepositoryResult.Success(
                     CollaborationStartResult(existingRuntime, existingSession, usage),
@@ -167,7 +166,7 @@ internal class CollaborationRepositoryComponent(
         validateStageAndActiveRun(command.run)?.let {
             return@collaborationTransaction RepositoryResult.Failure(it)
         }
-        validateContextUsage(command.run, command.contextUsage)?.let {
+        CollaborationValidation.validateContextUsage(command.run, command.contextUsage)?.let {
             return@collaborationTransaction RepositoryResult.Failure(it)
         }
 
@@ -191,150 +190,6 @@ internal class CollaborationRepositoryComponent(
         collaboration.insertCrossDiscussionSession(command.session)
         RepositoryResult.Success(
             CollaborationStartResult(runtime, command.session, messageUsage),
-        )
-    }
-
-    suspend fun createCrossDiscussionSynthesis(
-        command: CreateCrossDiscussionSynthesisCommand,
-    ): RepositoryResult<CollaborationStartResult> = transactions.collaborationTransaction(
-        "create_cross_discussion_synthesis",
-    ) {
-        val session = collaboration.getCrossDiscussionSession(command.sessionId)
-            ?: return@collaborationTransaction RepositoryResult.Failure(
-                RepositoryError.NotFound("cross_discussion_session", command.sessionId),
-            )
-        require(command.run.parentRunId == session.responseRunId)
-        require(command.run.triggerMessageId == session.triggerMessageId)
-        require(command.run.retryOfRunId == null)
-        require(command.participant.sourceId == session.integratorSkillId)
-
-        core.getExecutionRunByIdempotencyKey(command.run.idempotencyKey)?.let { existingRun ->
-            val existingRuntime = loadRuntime(existingRun, session.responseRunId)
-            val usage = collaboration.getMessageUsageSnapshotsForRun(existingRun.id)
-            if (
-                sameRunCreationPayload(existingRun, command.run) &&
-                core.getParticipantSnapshots(existingRun.id) == listOf(command.participant) &&
-                contextUsageMatches(existingRun.id, command.contextUsage) &&
-                session.synthesisRunId == existingRun.id
-            ) {
-                return@collaborationTransaction RepositoryResult.Success(
-                    CollaborationStartResult(existingRuntime, session, usage),
-                    idempotent = true,
-                )
-            }
-            return@collaborationTransaction idempotencyConflict(
-                "create_cross_discussion_synthesis",
-                command.run.idempotencyKey,
-            )
-        }
-
-        if (session.status !in setOf(
-                CrossDiscussionStatus.AWAITING_SYNTHESIS,
-                CrossDiscussionStatus.PARTIAL_SUCCESS,
-                CrossDiscussionStatus.SYNTHESIS_RETRYABLE,
-            )
-        ) {
-            return@collaborationTransaction invalidState(
-                "create_cross_discussion_synthesis",
-                "discussion_not_ready_for_synthesis",
-            )
-        }
-        if (session.status == CrossDiscussionStatus.PARTIAL_SUCCESS && !command.userAcceptedPartial) {
-            return@collaborationTransaction invalidState(
-                "create_cross_discussion_synthesis",
-                "partial_synthesis_confirmation_required",
-            )
-        }
-        validateContextUsage(command.run, command.contextUsage)?.let {
-            return@collaborationTransaction RepositoryResult.Failure(it)
-        }
-
-        val responseParticipants = core.getParticipantSnapshots(session.responseRunId)
-        val responseStates = core.getParticipantStates(session.responseRunId)
-            .associateBy { it.participantSnapshotId }
-        val successfulParticipants = responseParticipants.filter { participant ->
-            responseStates[participant.id]?.status == ExecutionParticipantStatus.SUCCEEDED
-        }
-        val failedParticipants = responseParticipants.filterNot { it in successfulParticipants }
-        if (successfulParticipants.isEmpty()) {
-            return@collaborationTransaction invalidState(
-                "create_cross_discussion_synthesis",
-                "no_successful_response",
-            )
-        }
-        if (failedParticipants.isNotEmpty() && !command.userAcceptedPartial) {
-            return@collaborationTransaction invalidState(
-                "create_cross_discussion_synthesis",
-                "partial_synthesis_confirmation_required",
-            )
-        }
-
-        val sourceMessageIds = successfulParticipants.map { participant ->
-            responseStates.getValue(participant.id).outputMessageId
-                ?: return@collaborationTransaction invalidState(
-                    "create_cross_discussion_synthesis",
-                    "successful_participant_missing_output",
-                )
-        }
-        val messageUsage = buildMessageUsage(
-            run = command.run,
-            selectedMessageIds = sourceMessageIds,
-            usedAt = command.createdAt,
-        ) ?: return@collaborationTransaction invalidState(
-            "create_cross_discussion_synthesis",
-            "response_message_usage_invalid",
-        )
-
-        val rootBudget = core.getRunBudget(session.responseRunId)
-            ?: return@collaborationTransaction invalidState(
-                "create_cross_discussion_synthesis",
-                "response_budget_missing",
-            )
-        if (rootBudget.closed) {
-            return@collaborationTransaction invalidState(
-                "create_cross_discussion_synthesis",
-                "response_budget_closed",
-            )
-        }
-        val runtime = insertRuntime(
-            run = command.run,
-            participants = listOf(command.participant),
-            budgetRootRunId = session.responseRunId,
-            budget = ExecutionRuntimeBudgetConfig(
-                maxCharacters = rootBudget.maxCharacters,
-                maxSearchQueriesPerCharacter = rootBudget.maxSearchQueriesPerCharacter,
-                maxOutputTokensPerAnswer = rootBudget.maxOutputTokensPerAnswer,
-            ),
-            contextUsage = command.contextUsage,
-            messageUsage = messageUsage,
-        )
-        val successfulIds = successfulParticipants.map { it.id }
-        val failedIds = failedParticipants.map { it.id }
-        if (
-            collaboration.compareAndSetCrossDiscussionSession(
-                sessionId = session.id,
-                expectedStatuses = listOf(session.status.storageValue),
-                synthesisRunId = command.run.id,
-                newStatus = CrossDiscussionStatus.SYNTHESIZING.storageValue,
-                successfulParticipantIdsJson = json.encodeToString(successfulIds),
-                failedParticipantIdsJson = json.encodeToString(failedIds),
-                partialSynthesisConfirmedAt = if (failedIds.isEmpty()) {
-                    session.partialSynthesisConfirmedAt
-                } else {
-                    command.createdAt
-                },
-                updatedAt = command.createdAt,
-                failureCode = null,
-            ) != 1
-        ) {
-            return@collaborationTransaction invalidState(
-                "create_cross_discussion_synthesis",
-                "discussion_state_changed",
-            )
-        }
-        val updatedSession = requireNotNull(collaboration.getCrossDiscussionSession(session.id))
-        RepositoryResult.Success(
-            CollaborationStartResult(runtime, updatedSession, messageUsage),
         )
     }
 
@@ -425,7 +280,7 @@ internal class CollaborationRepositoryComponent(
         val existing = core.getExecutionRunByIdempotencyKey(requestedRun.idempotencyKey)
             ?: return null
         return if (
-            sameRunCreationPayload(existing, requestedRun) &&
+            CollaborationValidation.sameRunCreationPayload(existing, requestedRun) &&
             core.getParticipantSnapshots(existing.id) == requestedParticipants.sortedBy { it.position } &&
             contextUsageMatches(existing.id, contextUsage)
         ) {
@@ -461,7 +316,7 @@ internal class CollaborationRepositoryComponent(
         val issue = requireNotNull(core.getIssue(command.issueId))
         val existing = core.getMessage(command.messageId)
         if (existing != null) {
-            check(messageMatches(existing, command))
+            check(CollaborationValidation.messageMatches(existing, command))
             return
         }
         val sessionId = ensureCompatibilitySession(issue, command)
@@ -624,104 +479,6 @@ internal class CollaborationRepositoryComponent(
             core.getPersonalContextUsagesForRun(runId) == sorted.personalContexts &&
             core.getSkillKnowledgeUsagesForRun(runId) == sorted.skillKnowledge
     }
-
-    private fun validateContextUsage(
-        run: ExecutionRunEntity,
-        usage: ContextUsageWriteSet,
-    ): RepositoryError? {
-        val materialValid = usage.materials.all { item ->
-            item.runId == run.id &&
-                item.issueId == run.issueId &&
-                item.stageId == run.stageId &&
-                item.contentSnapshot?.isNotBlank() == true &&
-                item.contentHash == ContextContentHasher.hash(requireNotNull(item.contentSnapshot)) &&
-                item.networkAllowed &&
-                item.userConfirmedAt > 0L
-        }
-        val personalValid = usage.personalContexts.all { item ->
-            item.runId == run.id &&
-                item.issueId == run.issueId &&
-                item.stageId == run.stageId &&
-                item.contentSnapshot?.isNotBlank() == true &&
-                item.contentHash == ContextContentHasher.hash(requireNotNull(item.contentSnapshot)) &&
-                item.networkAllowed &&
-                item.userConfirmedAt > 0L
-        }
-        val skillKnowledgeValid = usage.skillKnowledge.all { item ->
-            item.runId == run.id &&
-                item.issueId == run.issueId &&
-                item.stageId == run.stageId &&
-                item.sourceSkillId.isNotBlank() &&
-                item.documentId.isNotBlank() &&
-                item.titleSnapshot.isNotBlank() &&
-                item.relativePathSnapshot.isNotBlank() &&
-                item.contentSnapshot.isNotBlank() &&
-                item.contentHash == ContextContentHasher.hash(item.contentSnapshot) &&
-                item.userConfirmedAt > 0L
-        }
-        return if (materialValid && personalValid && skillKnowledgeValid) null else {
-            RepositoryError.ConstraintViolation(
-                "create_collaboration_runtime",
-                "context_usage_invalid",
-            )
-        }
-    }
-
-    private fun validateUserMessage(
-        command: AppendDomainMessageCommand,
-        run: ExecutionRunEntity,
-    ) {
-        require(command.messageId > 0L)
-        require(command.issueId == run.issueId)
-        require(command.stageId == run.stageId)
-        require(command.executionRunId == null)
-        require(command.participantSnapshotId == null)
-        require(command.senderId == "user")
-        require(!command.isPending)
-        require(command.text.isNotBlank())
-    }
-
-    private fun historyScopeFor(selectedMessageIds: List<Long>): ExecutionHistoryScope =
-        if (selectedMessageIds.isEmpty()) ExecutionHistoryScope.NO_HISTORY
-        else ExecutionHistoryScope.EXPLICIT_MESSAGES
-
-    private fun sameRunCreationPayload(
-        existing: ExecutionRunEntity,
-        requested: ExecutionRunEntity,
-    ): Boolean = existing.id == requested.id &&
-        existing.issueId == requested.issueId &&
-        existing.stageId == requested.stageId &&
-        existing.triggerMessageId == requested.triggerMessageId &&
-        existing.idempotencyKey == requested.idempotencyKey &&
-        existing.retryOfRunId == requested.retryOfRunId &&
-        existing.runKind == requested.runKind &&
-        existing.parentRunId == requested.parentRunId &&
-        existing.discussionId == requested.discussionId &&
-        existing.historyScope == requested.historyScope &&
-        existing.createdAt == requested.createdAt
-
-    private fun messageMatches(
-        existing: Message,
-        command: AppendDomainMessageCommand,
-    ): Boolean = existing.id == command.messageId &&
-        existing.issueId == command.issueId &&
-        existing.stageId == command.stageId &&
-        existing.executionRunId == null &&
-        existing.participantSnapshotId == null &&
-        existing.senderId == command.senderId &&
-        existing.senderName == command.senderName &&
-        existing.avatar == command.avatar &&
-        existing.text == command.text &&
-        existing.timestamp == command.timestamp &&
-        !existing.isPending &&
-        existing.roundIndex == command.roundIndex
-
-    private fun messageUsageMatches(
-        existing: List<ExecutionMessageUsageSnapshotEntity>,
-        run: ExecutionRunEntity,
-        requestedMessageIds: List<Long>,
-    ): Boolean = existing.map { it.sourceMessageId } == requestedMessageIds &&
-        existing.all { it.runId == run.id }
 
     private fun <T> idempotencyConflict(operation: String, key: String): RepositoryResult<T> =
         RepositoryResult.Failure(RepositoryError.IdempotencyConflict(operation, key))

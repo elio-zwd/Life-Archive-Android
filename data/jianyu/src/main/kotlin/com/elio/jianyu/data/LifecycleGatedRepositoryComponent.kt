@@ -21,7 +21,7 @@ internal class LifecycleGatedRepositoryComponent(
     private val pendingMessages: PendingMessageRepositoryComponent,
     private val resources: ResourceRepositoryComponent,
     private val usages: UsageRepositoryComponent,
-    private val materialContext: MaterialContextRepositoryComponent,
+    private val contextUsage: ContextUsageRepositoryComponent,
     private val lifecycleRecovery: LifecycleRecoveryRepositoryComponent,
 ) {
     suspend fun createStage(command: CreateStageCommand): RepositoryResult<StageEntity> =
@@ -160,7 +160,7 @@ internal class LifecycleGatedRepositoryComponent(
         command: PrepareExecutionContextCommand,
     ): RepositoryResult<PreparedExecutionContext> =
         gate(command.draft.issueId, IssueWriteAction.RECORD_CONTEXT_USAGE, "prepare_execution_context") {
-            materialContext.prepareExecutionContext(command)
+            contextUsage.prepareExecutionContext(command)
         }
 
     suspend fun prepareAndRecordConversationContextUsage(
@@ -172,7 +172,7 @@ internal class LifecycleGatedRepositoryComponent(
             IssueWriteAction.RECORD_CONTEXT_USAGE,
             "prepare_conversation_context_usage",
         ) {
-            materialContext.prepareAndRecordConversationContextUsage(command, usageScopeId)
+            contextUsage.prepareAndRecordConversationContextUsage(command, usageScopeId)
         }
 
     suspend fun moveIssueToTrash(

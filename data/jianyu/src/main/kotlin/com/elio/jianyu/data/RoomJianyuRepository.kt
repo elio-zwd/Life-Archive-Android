@@ -28,6 +28,7 @@ class RoomJianyuRepository(
     private val artifactSourceRecovery = ArtifactSourceRecoveryRepositoryComponent(transactions)
     private val usages = UsageRepositoryComponent(transactions)
     private val materialContext = MaterialContextRepositoryComponent(transactions)
+    private val contextUsage = ContextUsageRepositoryComponent(transactions)
     private val lifecycleRecovery = LifecycleRecoveryRepositoryComponent(transactions)
     private val lifecycleWrites = LifecycleGatedRepositoryComponent(
         writeGate = IssueLifecycleWriteGate(database),
@@ -41,7 +42,7 @@ class RoomJianyuRepository(
         pendingMessages = pendingMessages,
         resources = resources,
         usages = usages,
-        materialContext = materialContext,
+        contextUsage = contextUsage,
         lifecycleRecovery = lifecycleRecovery,
     )
 
@@ -197,7 +198,7 @@ class RoomJianyuRepository(
     ) = lifecycleWrites.prepareAndRecordConversationContextUsage(command, usageScopeId)
 
     override suspend fun listRunContextUsage(runId: String) =
-        materialContext.listRunContextUsage(runId)
+        contextUsage.listRunContextUsage(runId)
 
     override suspend fun saveOfficialSkillCombination(command: SaveOfficialSkillCombinationCommand) =
         resources.saveOfficialSkillCombination(command)
