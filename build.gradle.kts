@@ -34,17 +34,25 @@ val allowedModules = mapOf(
     ":feature:editor" to setOf(":domain:notes", ":core:document", ":core:designsystem", ":core:preferences", ":core:markdown"),
     ":feature:settings" to setOf(":domain:notes", ":domain:sync", ":core:preferences", ":core:backup", ":core:designsystem"),
     ":domain:sync" to setOf(":domain:notes"),
-    ":data:sync" to setOf(":domain:sync", ":domain:notes", ":data:notes", ":core:document", ":core:backup"),
+    ":data:sync" to setOf(":domain:sync", ":domain:notes", ":core:document", ":core:backup"),
 )
+// 同步集成测试需要创建真实笔记库，正式代码只能通过笔记领域契约访问。
+val unitTestOnlyModules = mapOf(":data:sync" to setOf(":data:notes"))
+
 tasks.register("checkArchitecture") {
     group = "verification"
     val boundaries = allowedModules
+    val testBoundaries = unitTestOnlyModules
     // 配置阶段提取依赖信息，执行时只读取普通值和源文件。
     val modules = subprojects.filter { it.buildFile.isFile }
-    val graph = modules.associate { p ->
+    val dependenciesByScope = modules.associate { p ->
         p.path to p.configurations.flatMap { c ->
-            c.dependencies.withType<org.gradle.api.artifacts.ProjectDependency>().map { it.path }
-        }.filter { it != p.path }.toSet()
+            c.dependencies.withType<org.gradle.api.artifacts.ProjectDependency>()
+                .filter { it.path != p.path }.map { c.name to it.path }
+        }.toSet()
+    }
+    val graph = dependenciesByScope.mapValues { (_, dependencies) ->
+        dependencies.map { it.second }.toSet()
     }
     val pureModules = modules.filter { it.path.startsWith(":domain:") || it.path == ":core:document" }
     val androidModules = pureModules.filter {
@@ -69,7 +77,12 @@ tasks.register("checkArchitecture") {
                 check(edges.none { it.startsWith(":data:") || it.startsWith(":feature:") }) { "$path 禁止依赖 data 或其他 feature：$edges" }
             }
             val allowed = boundaries[path] ?: error("请为 $path 明确声明依赖边界")
-            check(edges.all { it in allowed || (path == ":app" && it.startsWith(":feature:")) }) { "$path 存在越界依赖：${edges - allowed}" }
+            dependenciesByScope.getValue(path).forEach { (scope, target) ->
+                val unitTestOnly = scope == "testImplementation" && target in testBoundaries[path].orEmpty()
+                check(target in allowed || unitTestOnly || (path == ":app" && target.startsWith(":feature:"))) {
+                    "$path 的 $scope 存在越界依赖：$target"
+                }
+            }
         }
         fun visit(node: String, stack: Set<String>) {
             check(node !in stack) { "循环依赖：$stack -> $node" }
