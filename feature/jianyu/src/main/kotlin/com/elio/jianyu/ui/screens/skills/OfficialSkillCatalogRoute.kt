@@ -7,7 +7,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import com.elio.jianyu.ui.lifecycle.sessionCoroutineScope as rememberCoroutineScope
-import androidx.compose.runtime.saveable.mapSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -22,90 +21,14 @@ import com.elio.jianyu.domain.RepositoryResult
 import com.elio.jianyu.domain.SaveOfficialSkillCombinationCommand
 import com.elio.jianyu.skill.catalog.OfficialSkillCatalog
 import com.elio.jianyu.skill.catalog.OfficialSkillCatalogFilters
-import com.elio.jianyu.skill.catalog.OfficialSkillCatalogQuery
-import com.elio.jianyu.skill.catalog.OfficialSkillCatalogRuntime
-import com.elio.jianyu.skill.catalog.OfficialSkillCatalogRuntimeResult
 import com.elio.jianyu.skill.catalog.OfficialSkillCombinationDraft
 import com.elio.jianyu.skill.catalog.OfficialSkillCombinationDraftValidator
 import com.elio.jianyu.skill.catalog.OfficialSkillCombinationMemberDraft
-import com.elio.jianyu.skill.catalog.OfficialSkillMaterialRequirement
-import com.elio.jianyu.skill.catalog.OfficialSkillNetworkRequirement
 import com.elio.jianyu.skill.catalog.OfficialSkillPreferences
-import com.elio.jianyu.skill.catalog.OfficialSkillPrimaryType
-import com.elio.jianyu.skill.catalog.OfficialSkillPrimaryValue
-import com.elio.jianyu.skill.catalog.OfficialSkillPublicationStatus
-import com.elio.jianyu.skill.catalog.OfficialSkillRiskLevel
-import com.elio.jianyu.skill.catalog.OfficialSkillUseMode
 import com.elio.jianyu.skill.catalog.OfficialSkillUseRequest
 import com.elio.jianyu.skill.role.SkillRolePresentationLoadResult
 import java.util.UUID
 import kotlinx.coroutines.launch
-
-/**
- * PR09-04 可直接消费的稳定公共入口。
- *
- * App 组合层应先创建 [OfficialSkillCatalogRuntime]，使用其中 validator 构造
- * RoomJianyuRepository，再把同一 runtime 传入本 Route，保证目录与 ID 校验事实源一致。
- */
-@Composable
-fun OfficialSkillCatalogRoute(
-    presentationLoader: com.elio.jianyu.skill.role.RolePresentationLoader,
-
-    repository: JianyuRepository,
-    runtime: OfficialSkillCatalogRuntime,
-    onUseSkill: (OfficialSkillUseRequest) -> Unit,
-    modifier: Modifier = Modifier,
-    initialSkillId: String? = null,
-    onDismissInitialDetail: (() -> Unit)? = null,
-    clock: () -> Long = System::currentTimeMillis,
-    combinationIdFactory: () -> String = { "official-combination-${UUID.randomUUID()}" },
-) {
-    OfficialSkillCatalogRoute(
-    presentationLoader = presentationLoader,
-        repository = repository,
-        catalog = runtime.catalog,
-        preferences = runtime.preferences,
-        onUseSkill = onUseSkill,
-        modifier = modifier,
-        initialSkillId = initialSkillId,
-        onDismissInitialDetail = onDismissInitialDetail,
-        clock = clock,
-        combinationIdFactory = combinationIdFactory,
-    )
-}
-
-/** Catalog 解析失败时保持本地错误状态，不降级为允许任意官方 ID。 */
-@Composable
-fun OfficialSkillCatalogRoute(
-    presentationLoader: com.elio.jianyu.skill.role.RolePresentationLoader,
-
-    repository: JianyuRepository,
-    runtimeResult: OfficialSkillCatalogRuntimeResult,
-    onUseSkill: (OfficialSkillUseRequest) -> Unit,
-    modifier: Modifier = Modifier,
-    initialSkillId: String? = null,
-    onDismissInitialDetail: (() -> Unit)? = null,
-) {
-    when (runtimeResult) {
-        is OfficialSkillCatalogRuntimeResult.Failure -> OfficialSkillCatalogScreen(
-            uiState = OfficialSkillCatalogUiState(
-                isLoading = false,
-                catalogError = runtimeResult.message,
-            ),
-            onEvent = {},
-            modifier = modifier,
-        )
-        is OfficialSkillCatalogRuntimeResult.Success -> OfficialSkillCatalogRoute(
-    presentationLoader = presentationLoader,
-            repository = repository,
-            runtime = runtimeResult.runtime,
-            onUseSkill = onUseSkill,
-            modifier = modifier,
-            initialSkillId = initialSkillId,
-            onDismissInitialDetail = onDismissInitialDetail,
-        )
-    }
-}
 
 @Composable
 fun OfficialSkillCatalogRoute(
@@ -221,30 +144,7 @@ fun OfficialSkillCatalogRoute(
         initialSkillId?.let { preferences.onSkillDetailViewed(it) }
     }
 
-    val recentIds = recentUses.mapTo(linkedSetOf()) { it.skillId }
-    val effectiveFilters = when (section) {
-        OfficialSkillCatalogSection.DISCOVER -> filters
-        OfficialSkillCatalogSection.FAVORITES -> filters.copy(favoritesOnly = true)
-        OfficialSkillCatalogSection.RECENT -> filters.copy(recentOnly = true)
-        OfficialSkillCatalogSection.COMBINATIONS -> filters
-    }
-    val queriedSkills = OfficialSkillCatalogQuery.apply(
-        catalog = catalog,
-        query = query,
-        filters = effectiveFilters,
-        favoriteIds = favoriteIds,
-        recentSkillIds = recentIds,
-    )
-    val visibleSkills = if (section == OfficialSkillCatalogSection.RECENT) {
-        val recentOrder = recentUses.mapIndexed { index, use -> use.skillId to index }.toMap()
-        queriedSkills.sortedWith(
-            compareBy<com.elio.jianyu.skill.catalog.OfficialSkillDefinition> {
-                recentOrder[it.id] ?: Int.MAX_VALUE
-            }.thenBy { it.defaultOrder },
-        )
-    } else {
-        queriedSkills
-    }
+    val visibleSkills = visibleCatalogSkills(catalog, query, section, filters, favoriteIds, recentUses)
     val roleCatalog = projectSkillRoleCatalog(
         catalog = catalog,
         presentationCatalog = presentationCatalog,
@@ -283,30 +183,30 @@ fun OfficialSkillCatalogRoute(
                     filterDialogVisible = event.visible
                 }
                 is OfficialSkillCatalogEvent.TogglePrimaryType -> {
-                    filters = filters.copy(primaryTypes = filters.primaryTypes.toggle(event.value))
+                    filters = filters.copy(primaryTypes = filters.primaryTypes.toggleCatalogFilter(event.value))
                 }
                 is OfficialSkillCatalogEvent.TogglePrimaryValue -> {
-                    filters = filters.copy(primaryValues = filters.primaryValues.toggle(event.value))
+                    filters = filters.copy(primaryValues = filters.primaryValues.toggleCatalogFilter(event.value))
                 }
                 is OfficialSkillCatalogEvent.ToggleUseMode -> {
-                    filters = filters.copy(useModes = filters.useModes.toggle(event.value))
+                    filters = filters.copy(useModes = filters.useModes.toggleCatalogFilter(event.value))
                 }
                 is OfficialSkillCatalogEvent.ToggleNetwork -> {
                     filters = filters.copy(
-                        networkRequirements = filters.networkRequirements.toggle(event.value),
+                        networkRequirements = filters.networkRequirements.toggleCatalogFilter(event.value),
                     )
                 }
                 is OfficialSkillCatalogEvent.ToggleMaterial -> {
                     filters = filters.copy(
-                        materialRequirements = filters.materialRequirements.toggle(event.value),
+                        materialRequirements = filters.materialRequirements.toggleCatalogFilter(event.value),
                     )
                 }
                 is OfficialSkillCatalogEvent.ToggleRisk -> {
-                    filters = filters.copy(risks = filters.risks.toggle(event.value))
+                    filters = filters.copy(risks = filters.risks.toggleCatalogFilter(event.value))
                 }
                 is OfficialSkillCatalogEvent.TogglePublication -> {
                     filters = filters.copy(
-                        publicationStatuses = filters.publicationStatuses.toggle(event.value),
+                        publicationStatuses = filters.publicationStatuses.toggleCatalogFilter(event.value),
                     )
                 }
                 OfficialSkillCatalogEvent.ToggleExecutableOnly -> {
@@ -567,50 +467,3 @@ private fun com.elio.jianyu.skill.catalog.OfficialSkillCombinationDraftIssue.toU
         "unsafe_default_responsibility" -> "默认职责不得覆盖官方 Prompt、系统边界或安全规则"
         else -> "组合数据不完整"
     }
-
-private fun <T> Set<T>.toggle(value: T): Set<T> = if (value in this) this - value else this + value
-
-private val officialSkillCatalogFiltersSaver = mapSaver(
-    save = { filters ->
-        mapOf(
-            "primaryTypes" to filters.primaryTypes.joinToString(",") { it.name },
-            "primaryValues" to filters.primaryValues.joinToString(",") { it.name },
-            "useModes" to filters.useModes.joinToString(",") { it.name },
-            "network" to filters.networkRequirements.joinToString(",") { it.name },
-            "materials" to filters.materialRequirements.joinToString(",") { it.name },
-            "risks" to filters.risks.joinToString(",") { it.name },
-            "publication" to filters.publicationStatuses.joinToString(",") { it.name },
-            "executable" to filters.executableOnly,
-        )
-    },
-    restore = { values ->
-        OfficialSkillCatalogFilters(
-            primaryTypes = enumSet(values["primaryTypes"] as? String, OfficialSkillPrimaryType.entries),
-            primaryValues = enumSet(values["primaryValues"] as? String, OfficialSkillPrimaryValue.entries),
-            useModes = enumSet(values["useModes"] as? String, OfficialSkillUseMode.entries),
-            networkRequirements = enumSet(
-                values["network"] as? String,
-                OfficialSkillNetworkRequirement.entries,
-            ),
-            materialRequirements = enumSet(
-                values["materials"] as? String,
-                OfficialSkillMaterialRequirement.entries,
-            ),
-            risks = enumSet(values["risks"] as? String, OfficialSkillRiskLevel.entries),
-            publicationStatuses = enumSet(
-                values["publication"] as? String,
-                OfficialSkillPublicationStatus.entries,
-            ),
-            executableOnly = values["executable"] as? Boolean ?: false,
-        )
-    },
-)
-
-private fun <T : Enum<T>> enumSet(
-    encoded: String?,
-    values: List<T>,
-): Set<T> {
-    if (encoded.isNullOrBlank()) return emptySet()
-    val byName = values.associateBy { it.name }
-    return encoded.split(',').mapNotNullTo(linkedSetOf(), byName::get)
-}
