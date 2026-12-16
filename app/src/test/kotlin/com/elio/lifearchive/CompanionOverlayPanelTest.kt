@@ -17,6 +17,21 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w432dp-h960dp-mdpi")
 class CompanionOverlayPanelTest {
+    @Test fun sizeMenuRestoresFractionWithoutTreatingInitialProgressAsUserInput() {
+        val menus = CompanionOverlayMenus(ApplicationProvider.getApplicationContext(), DocumentPalette.BLUE)
+        var saved: Int? = null
+        val body = menus.size(
+            heightFraction = .32f,
+            onTouch = { fail("初始化不应触发拖动") },
+            onPreview = { fail("初始化不应移动窗口") },
+            onSave = { saved = it.progress },
+            onDone = {},
+        ) as android.widget.LinearLayout
+        assertEquals("角色大小 · 32%", (body.getChildAt(0) as android.widget.TextView).text.toString())
+        assertEquals(17, (body.getChildAt(1) as android.widget.SeekBar).progress)
+        assertNull(saved)
+    }
+
     @Test fun idleWindowContainsOnlyTheTransparentRole() {
         val panel = CompanionOverlayPanel(ApplicationProvider.getApplicationContext())
         assertEquals(1, panel.childCount)

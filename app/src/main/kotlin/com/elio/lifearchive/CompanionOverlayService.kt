@@ -4,20 +4,15 @@ import android.app.*
 import android.content.*
 import android.content.res.Configuration
 import android.graphics.Rect
-import android.graphics.drawable.GradientDrawable
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
-import android.hardware.input.InputManager
 import android.os.*
 import android.provider.Settings
 import android.view.*
 import android.view.inputmethod.InputMethodManager
-import android.widget.*
-import androidx.compose.ui.graphics.toArgb
 import com.elio.lifearchive.core.designsystem.DocumentPalette
-import com.elio.lifearchive.core.designsystem.colors
 import com.elio.lifearchive.core.live2d.Live2DModelCatalog
 import com.elio.lifearchive.core.live2d.Live2DModelMetrics
 import com.elio.lifearchive.core.live2d.Live2DModelSource
@@ -27,11 +22,9 @@ import com.elio.lifearchive.domain.pet.*
 import dagger.hilt.android.AndroidEntryPoint
 import java.time.LocalDate
 import java.time.LocalTime
-import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Provider
 import kotlinx.coroutines.*
-import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /** 服务只管理系统窗口；聊天和主动问候分别通过伙伴公开接口提交。 */
@@ -50,9 +43,8 @@ class CompanionOverlayService : Service() {
     private var dismissJob: Job? = null
     private var greetingJob: Job? = null
     private var passthroughJob: Job? = null
-    private var draftWrite: Job? = null
-    private var draftVersion = 0L
-    private var sending = false
+    private val chatActions = CompanionChatActions(scope, { repository }, { chat })
+    private val windows by lazy { CompanionWindowLayout(params, wm, ::dp) }
     private var palette = DocumentPalette.BLUE
     private var pref: UserPreferences? = null
     private var lastSettings: OverlaySettings? = null
@@ -70,14 +62,8 @@ class CompanionOverlayService : Service() {
     private var currentCue = ""
     private var orientation = Configuration.ORIENTATION_UNDEFINED
     private var roleBounds = Rect()
-    private val params = windowParams(false)
-    private val maximumTouchOpacity by lazy {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            getSystemService(InputManager::class.java).maximumObscuringOpacityForTouch
-        } else {
-            1f
-        }
-    }
+    private val params = companionWindowParams(false)
+    private val maximumTouchOpacity by lazy { maximumOverlayTouchOpacity() }
 
     private val shakeListener = object : SensorEventListener {
         override fun onSensorChanged(event: SensorEvent) {
@@ -191,7 +177,7 @@ class CompanionOverlayService : Service() {
             drag = { dx, dy ->
                 dragging = true
                 passthroughJob?.cancel()
-                val point = overlayPlacement(dragStartX + dx.toInt(), dragStartY + dy.toInt(), params.width, params.height, safeBounds(), false)
+                val point = overlayPlacement(dragStartX + dx.toInt(), dragStartY + dy.toInt(), params.width, params.height, windows.safeBounds(), false)
                 params.x = point.x; params.y = point.y; updateRole()
             },
             finishDrag = { dragging = false; savePosition(); scheduleAutoPassthrough() },
@@ -222,7 +208,7 @@ class CompanionOverlayService : Service() {
                         scheduleAutoPassthrough()
                     }
                     syncStageAndWalk(state.overlay)
-                    chat?.render(state, updateDraft = draftWrite?.isActive != true && !sending)
+                    chat?.render(state, updateDraft = chatActions.canRefreshDraft)
                     val message = state.messages.lastOrNull { it.role == MessageRole.COMPANION }
                     val cue = message?.id.toString() + ":" + message?.status
                     if (cue != currentCue) {
@@ -331,63 +317,40 @@ class CompanionOverlayService : Service() {
 
     private fun showMenu() {
         passthroughJob?.cancel()
-        val body = card()
-        menuItem(body, "聊天", null) { showChat() }
-        menuItem(body, "调整大小", null) { showSize() }
-        menuItem(body, "立即进入穿透", null) { enterPassthrough() }
-        menuItem(body, "安静一小时", null) {
-            scope.launch { safeUpdate { it.copy(mutedUntil = System.currentTimeMillis() + 3_600_000) } }; hideAuxiliary()
-        }
-        menuItem(body, "陪伴设置", null) { showSettings() }
-        menuItem(body, "关闭桌面陪伴", null) { stopAfterDraft() }
+        val body = CompanionOverlayMenus(this, palette).menu(
+            ::showChat, ::showSize, ::enterPassthrough,
+            mute = {
+                scope.launch { safeUpdate { it.copy(mutedUntil = System.currentTimeMillis() + 3_600_000) } }
+                hideAuxiliary()
+            },
+            settings = ::showSettings, stop = ::stopAfterDraft,
+        )
         showAuxiliary(body, dp(178), false, 8_000)
     }
+
     private fun showSize() {
         passthroughJob?.cancel()
-        val body = card()
-        val value = TextView(this).apply { textSize = 14f; setTextColor(palette.colors.ink.toArgb()) }
-        body.addView(value)
-        val slider = SeekBar(this).apply { max = 25; progress = (((repository?.state?.value?.overlay?.heightFraction ?: .25f) - .15f) * 100).roundToInt() }
-        fun updateLabel(progress: Int) { value.text = "角色大小 · " + (progress + 15) + "%" }
-        updateLabel(slider.progress)
-        slider.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                updateLabel(progress)
-                if (fromUser) { dismissJob?.cancel(); placeRole((lastSettings ?: OverlaySettings()).copy(heightFraction = (progress + 15) / 100f)) }
-            }
-            override fun onStartTrackingTouch(seekBar: SeekBar?) { dismissJob?.cancel() }
-            override fun onStopTrackingTouch(seekBar: SeekBar?) { scope.launch { safeUpdate { it.copy(heightFraction = (slider.progress + 15) / 100f) } } }
-        })
-        body.addView(slider); menuItem(body, "完成", null) { hideAuxiliary() }
+        val body = CompanionOverlayMenus(this, palette).size(
+            heightFraction = repository?.state?.value?.overlay?.heightFraction ?: .25f,
+            onTouch = { dismissJob?.cancel() },
+            onPreview = { placeRole((lastSettings ?: OverlaySettings()).copy(heightFraction = it)) },
+            onSave = { slider -> scope.launch { safeUpdate { it.copy(heightFraction = (slider.progress + 15) / 100f) } } },
+            onDone = ::hideAuxiliary,
+        )
         showAuxiliary(body, dp(232), false)
     }
+
     private fun showSettings() {
         passthroughJob?.cancel()
-        val body = card()
-        val settings = repository?.state?.value?.overlay ?: OverlaySettings()
-        menuItem(body, (if (settings.autoPassthrough) "✓ " else "") + "5 秒无操作自动穿透", null) {
-            scope.launch { safeUpdate { it.copy(autoPassthrough = !it.autoPassthrough) }; showSettings() }
-        }
-        menuItem(body, (if (settings.autoWalk) "✓ " else "") + "支持时自动横向走动", null) {
-            scope.launch { safeUpdate { it.copy(autoWalk = !it.autoWalk) }; showSettings() }
-        }
-        GreetingMode.entries.forEach { mode ->
-            menuItem(body, (if (settings.greetingMode == mode) "✓ " else "") + when (mode) {
-                GreetingMode.OFF -> "关闭主动发言"; GreetingMode.LOCAL -> "本地短句"; GreetingMode.LOCAL_AI -> "本地＋AI"
-            }, null) { scope.launch { safeUpdate { it.copy(greetingMode = mode) }; showSettings() } }
-        }
-        val quiet = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        val start = NumberPicker(this).apply { minValue = 0; maxValue = 23; value = settings.quietStartHour; contentDescription = "安静开始小时"; descendantFocusability = NumberPicker.FOCUS_BLOCK_DESCENDANTS }
-        val end = NumberPicker(this).apply { minValue = 0; maxValue = 23; value = settings.quietEndHour; contentDescription = "安静结束小时"; descendantFocusability = NumberPicker.FOCUS_BLOCK_DESCENDANTS }
-        quiet.addView(start, LinearLayout.LayoutParams(0, dp(110), 1f))
-        quiet.addView(TextView(this).apply { text = "至"; setTextColor(palette.colors.ink.toArgb()) })
-        quiet.addView(end, LinearLayout.LayoutParams(0, dp(110), 1f))
-        body.addView(TextView(this).apply { text = "安静时段（小时，相同表示关闭）"; textSize = 12f; setTextColor(palette.colors.muted.toArgb()) })
-        body.addView(quiet)
-        menuItem(body, "保存安静时段", null) {
-            scope.launch { safeUpdate { it.copy(quietStartHour = start.value, quietEndHour = end.value) } }; hideAuxiliary()
-        }
-        menuItem(body, "打开伙伴设置", null) { hideAuxiliary(); startActivity(openIntent(settings = true)) }
+        val body = CompanionOverlayMenus(this, palette).settings(
+            settings = repository?.state?.value?.overlay ?: OverlaySettings(),
+            onChange = { transform -> scope.launch { safeUpdate(transform); showSettings() } },
+            onSaveQuietHours = { start, end ->
+                scope.launch { safeUpdate { it.copy(quietStartHour = start.value, quietEndHour = end.value) } }
+                hideAuxiliary()
+            },
+            onOpen = { hideAuxiliary(); startActivity(openIntent(settings = true)) },
+        )
         showAuxiliary(body, dp(248), false)
     }
 
@@ -397,53 +360,14 @@ class CompanionOverlayService : Service() {
         val view = CompanionOverlayChat(this)
         view.palette(palette)
         repository?.state?.value?.let { view.render(it) }
-        view.input.isEnabled = repository != null; view.send.isEnabled = repository != null && !sending
-        view.onDraft = { text ->
-            val previous = draftWrite; val version = ++draftVersion
-            draftWrite = scope.launch {
-                try {
-                    previous?.join(); repository?.saveDraft(text)
-                    if (draftVersion == version && !sending) repository?.state?.value?.let { chat?.render(it, updateBubble = false) }
-                } catch (cancelled: CancellationException) { throw cancelled }
-                catch (_: Exception) { chat?.failure("草稿未保存，请重试。") }
-            }
-        }
-        view.collapse.setOnClickListener { hideAuxiliary() }
-        view.open.setOnClickListener { hideAuxiliary(); startActivity(openIntent()) }
-        view.send.setOnClickListener {
-            val repo = repository ?: return@setOnClickListener
-            if (repo.state.value.generating) { scope.launch { repo.cancel() }; return@setOnClickListener }
-            val text = view.input.text.toString()
-            if (text.isBlank() || sending) return@setOnClickListener
-            sending = true; view.send.isEnabled = false
-            scope.launch {
-                try { draftWrite?.join(); repo.send(text, UUID.randomUUID().toString()) }
-                catch (cancelled: CancellationException) { throw cancelled }
-                catch (_: Exception) { chat?.failure("发送未完成，请重试。") }
-                finally { sending = false; chat?.send?.isEnabled = true }
-            }
-        }
+        chatActions.bind(view, ::hideAuxiliary) { startActivity(openIntent()) }
         showAuxiliary(view, dp(320), true)
     }
     private fun bubble(text: String) {
         if (!unlocked() || auxiliary != null || dragging) return
-        val view = TextView(this).apply {
-            this.text = text; textSize = 14f; maxLines = 3; setTextColor(palette.colors.ink.toArgb())
-            setPadding(dp(13), dp(10), dp(13), dp(10)); background = rounded(18); alpha = 0f
-        }
+        val view = CompanionOverlayMenus(this, palette).bubble(text)
         showAuxiliary(view, dp(184), false, 5_000)
         view.animate().alpha(1f).setDuration(180).start()
-    }
-    private fun card() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(10), dp(8), dp(10), dp(8)); background = rounded(20) }
-    private fun menuItem(parent: LinearLayout, title: String, detail: String?, action: () -> Unit) {
-        parent.addView(TextView(this).apply {
-            text = if (detail == null) title else "$title\n$detail"; textSize = 14f; setTextColor(palette.colors.ink.toArgb())
-            setPadding(dp(10), dp(10), dp(10), dp(10)); isClickable = true; isFocusable = true
-            contentDescription = title; setOnClickListener { action() }
-        }, LinearLayout.LayoutParams(-1, -2))
-    }
-    private fun rounded(radius: Int) = GradientDrawable().apply {
-        setColor(palette.colors.background.toArgb()); cornerRadius = dp(radius).toFloat(); setStroke(dp(1), palette.colors.line.toArgb())
     }
 
     @android.annotation.SuppressLint("ClickableViewAccessibility")
@@ -451,8 +375,8 @@ class CompanionOverlayService : Service() {
         hideAuxiliary()
         if (panel == null || !unlocked()) return
         auxiliary = view; chat = view as? CompanionOverlayChat
-        val bounds = safeBounds()
-        val layout = windowParams(focusable).apply {
+        val bounds = windows.safeBounds()
+        val layout = companionWindowParams(focusable).apply {
             this.width = minOf(width, bounds.width()); height = WindowManager.LayoutParams.WRAP_CONTENT
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         }
@@ -462,12 +386,12 @@ class CompanionOverlayService : Service() {
         }
         view.measure(View.MeasureSpec.makeMeasureSpec(layout.width, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec((bounds.height() * .65f).toInt(), View.MeasureSpec.AT_MOST))
-        positionAuxiliary(view, layout)
+        windows.positionAuxiliary(view, layout)
         view.setOnTouchListener { _, event ->
             if (event.actionMasked == MotionEvent.ACTION_OUTSIDE && auxiliary === view && view !is CompanionOverlayChat) { hideAuxiliary(); true } else false
         }
         view.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-            if (auxiliary === view && positionAuxiliary(view, layout)) runCatching { wm.updateViewLayout(view, layout) }
+            if (auxiliary === view && windows.positionAuxiliary(view, layout)) runCatching { wm.updateViewLayout(view, layout) }
         }
         try {
             wm.addView(view, layout)
@@ -483,26 +407,6 @@ class CompanionOverlayService : Service() {
                 if (auxiliary === view) hideAuxiliary()
             }
         }
-    }
-    private fun positionAuxiliary(view: View, layout: WindowManager.LayoutParams): Boolean {
-        val bounds = safeBounds()
-        if (view is CompanionOverlayChat && view.isAttachedToWindow) {
-            val visible = Rect(); view.getWindowVisibleDisplayFrame(visible)
-            if (visible.height() > dp(160)) bounds.bottom = minOf(bounds.bottom, visible.bottom)
-        }
-        val h = view.height.takeIf { it > 0 } ?: view.measuredHeight
-        val right = params.x + params.width + dp(8)
-        val left = params.x - layout.width - dp(8)
-        val fitsRight = right + layout.width <= bounds.right
-        val fitsLeft = left >= bounds.left
-        val x = if (fitsRight) right else if (fitsLeft) left else params.x + params.width / 2 - layout.width / 2
-        val y = if (fitsRight || fitsLeft) params.y + dp(8)
-            else if (params.y - h - dp(8) >= bounds.top) params.y - h - dp(8)
-            else params.y + params.height + dp(8)
-        val point = overlayPlacement(x, y, layout.width, h, bounds, false)
-        val changed = layout.x != point.x || layout.y != point.y
-        layout.x = point.x; layout.y = point.y
-        return changed
     }
     private fun hideAuxiliary() {
         dismissJob?.cancel(); dismissJob = null
@@ -520,18 +424,8 @@ class CompanionOverlayService : Service() {
         lastSettings?.let { syncStageAndWalk(it) }
         scheduleAutoPassthrough()
     }
-    private fun safeBounds(): Rect = if (Build.VERSION.SDK_INT >= 30) {
-        val metrics = wm.currentWindowMetrics
-        val inset = metrics.windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-        Rect(inset.left, inset.top, metrics.bounds.width() - inset.right, metrics.bounds.height() - inset.bottom)
-    } else {
-        val metrics = android.util.DisplayMetrics()
-        @Suppress("DEPRECATION")
-        wm.defaultDisplay.getRealMetrics(metrics)
-        Rect(0, dp(24), metrics.widthPixels, metrics.heightPixels - dp(24))
-    }
     private fun placeRole(settings: OverlaySettings) {
-        val bounds = safeBounds()
+        val bounds = windows.safeBounds()
         roleBounds = Rect(bounds)
         val target = overlayWindowLayout(bounds, settings, modelMetrics.canvasAspect, passthrough, dp(72))
         params.width = target.width
@@ -542,7 +436,7 @@ class CompanionOverlayService : Service() {
     }
     private fun savePosition() {
         if (passthrough) return
-        val bounds = safeBounds()
+        val bounds = windows.safeBounds()
         val x = (params.x - bounds.left).toFloat() / (bounds.width() - params.width).coerceAtLeast(1)
         val y = (params.y - bounds.top).toFloat() / (bounds.height() - params.height).coerceAtLeast(1)
         scope.launch { safeUpdate { it.copy(xFraction = x, yFraction = y) } }
@@ -567,7 +461,7 @@ class CompanionOverlayService : Service() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         // 输入法／硬件键盘也会派发配置变更，不能因此销毁正在输入的小窗。
-        if (newConfig.orientation != orientation || safeBounds() != roleBounds) {
+        if (newConfig.orientation != orientation || windows.safeBounds() != roleBounds) {
             hideAuxiliary(); gesture?.cancel(); dragging = false
             orientation = newConfig.orientation
             placeRole(repository?.state?.value?.overlay ?: OverlaySettings())
@@ -575,18 +469,11 @@ class CompanionOverlayService : Service() {
         applyPalette()
     }
     private fun unlocked() = getSystemService(PowerManager::class.java).isInteractive && !getSystemService(KeyguardManager::class.java).isKeyguardLocked
-    private fun stopAfterDraft() { scope.launch { draftWrite?.join(); stopSelf() } }
+    private fun stopAfterDraft() { scope.launch { chatActions.awaitDraft(); stopSelf() } }
     private fun openIntent(settings: Boolean = false) = Intent(this, MainActivity::class.java)
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         .putExtra(if (settings) "open-companion-settings" else "open-companion", true)
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
-    private fun windowParams(focusable: Boolean) = WindowManager.LayoutParams(
-        WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
-        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-            (if (focusable) 0 else WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH),
-        android.graphics.PixelFormat.TRANSLUCENT,
-    ).apply { gravity = Gravity.TOP or Gravity.START }
     override fun onDestroy() {
         running = false
         passthroughJob?.cancel(); unregisterShake()
@@ -604,25 +491,5 @@ class CompanionOverlayService : Service() {
         @Volatile internal var running = false
         internal fun stopIntent(context: Context): Intent = Intent(context, CompanionOverlayService::class.java).setAction(STOP)
         internal fun wakeIntent(context: Context): Intent = Intent(context, CompanionOverlayService::class.java).setAction(WAKE)
-    }
-}
-
-internal fun WindowManager.LayoutParams.applyCompanionOverlayTouchMode(
-    passthrough: Boolean,
-    maximumOpacity: Float,
-    sharesOpacity: Boolean,
-) {
-    val notTouchable = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-    if (passthrough) {
-        flags = flags or notTouchable
-        // 系统按 1 - (1 - alpha1) * (1 - alpha2) 合成窗口遮挡度。向上留出透明度舍入余量。
-        alpha = if (sharesOpacity && maximumOpacity < 1f) {
-            (1f - Math.nextUp(sqrt(1f - maximumOpacity))).coerceAtLeast(0f)
-        } else {
-            maximumOpacity
-        }
-    } else {
-        flags = flags and notTouchable.inv()
-        alpha = 1f
     }
 }
