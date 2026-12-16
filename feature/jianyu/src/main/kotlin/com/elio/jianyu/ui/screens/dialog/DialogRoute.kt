@@ -2,8 +2,6 @@ package com.elio.jianyu.ui.screens.dialog
 
 import android.widget.Toast
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -31,19 +29,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.semantics.Role
-import com.elio.jianyu.domain.ContextSourceType
 import com.elio.jianyu.domain.LifeExcerpt
 import com.elio.jianyu.domain.LifeQuestion
 import com.elio.jianyu.domain.LifeReadingReference
@@ -57,7 +46,6 @@ import com.elio.jianyu.skill.catalog.OfficialSkillCatalog
 import com.elio.jianyu.ui.components.LocalUserAvatarImage
 import com.elio.jianyu.ui.LocalLifeKnowledge
 import com.elio.jianyu.viewmodel.ConversationSession as RoundtableViewModel
-import com.elio.jianyu.viewmodel.ConversationContextSelection
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
 
@@ -497,71 +485,9 @@ fun DialogRoute(
                     DialogEvent.SelectMaterials -> {
                         scope.launch {
                             val (materials, personalContexts) = viewModel.loadAvailableConversationContext()
-                            val selected = viewModel.currentConversationContextSelections()
-                                .associateBy { it.sourceType to it.sourceId }
-                            val materialCandidates = materials.map { material ->
-                                val key = ContextSourceType.MATERIAL to material.id
-                                val previous = selected[key]?.takeIf {
-                                    it.expectedSourceHash == material.contentHash &&
-                                        it.expectedSourceUpdatedAt == material.updatedAt
-                                }
-                                DialogContextCandidate(
-                                    sourceType = ContextSourceType.MATERIAL,
-                                    sourceId = material.id,
-                                    title = material.title,
-                                    content = previous?.content ?: material.content,
-                                    sourceKind = material.sourceType,
-                                    sourceLocator = material.sourceLocator,
-                                    expectedSourceHash = material.contentHash,
-                                    expectedSourceUpdatedAt = material.updatedAt,
-                                    sensitive = material.sensitive,
-                                    selected = previous != null,
-                                    selectionOrder = previous?.confirmationOrder,
-                                    sensitiveConfirmed = previous?.sensitiveConfirmed == true,
-                                )
-                            }
-                            val personalCandidates = personalContexts.map { personal ->
-                                val key = ContextSourceType.PERSONAL_CONTEXT to personal.id
-                                val previous = selected[key]?.takeIf {
-                                    it.expectedSourceHash == personal.contentHash &&
-                                        it.expectedSourceUpdatedAt == personal.updatedAt
-                                }
-                                DialogContextCandidate(
-                                    sourceType = ContextSourceType.PERSONAL_CONTEXT,
-                                    sourceId = personal.id,
-                                    title = personal.title,
-                                    content = previous?.content ?: personal.content,
-                                    sourceKind = "personal_context",
-                                    expectedSourceHash = personal.contentHash,
-                                    expectedSourceUpdatedAt = personal.updatedAt,
-                                    sensitive = personal.sensitive,
-                                    selected = previous != null,
-                                    selectionOrder = previous?.confirmationOrder,
-                                    sensitiveConfirmed = previous?.sensitiveConfirmed == true,
-                                )
-                            }
-                            val skillKnowledgeCandidates = selected.values
-                                .filter { it.sourceType == ContextSourceType.SKILL_KNOWLEDGE }
-                                .sortedBy { it.confirmationOrder }
-                                .map { previous ->
-                                    DialogContextCandidate(
-                                        sourceType = ContextSourceType.SKILL_KNOWLEDGE,
-                                        sourceId = previous.sourceId,
-                                        title = previous.title,
-                                        content = previous.content,
-                                        sourceKind = previous.sourceKind,
-                                        sourceLocator = previous.sourceLocator,
-                                        expectedSourceHash = previous.expectedSourceHash,
-                                        expectedSourceUpdatedAt = 0L,
-                                        sensitive = false,
-                                        selected = true,
-                                        selectionOrder = previous.confirmationOrder,
-                                        sensitiveConfirmed = false,
-                                    )
-                                }
-                            val candidates =
-                                materialCandidates + personalCandidates + skillKnowledgeCandidates
-                            contextConfirmation = DialogContextState(candidates)
+                            contextConfirmation = dialogContextState(
+                                materials, personalContexts, viewModel.currentConversationContextSelections(),
+                            )
                         }
                     }
                     DialogEvent.ViewReferenceContent -> showReferenceDialog = true
@@ -616,23 +542,7 @@ fun DialogRoute(
             lifeAutoSearch = lifeAutoSearch,
             onLifeAutoSearchChange = if (lifeKnowledge != null) ({ enabled -> lifeAutoSearch = enabled }) else null,
             onConfirm = {
-                val selections = state.selectedItems.map { candidate ->
-                    ConversationContextSelection(
-                        sourceType = candidate.sourceType,
-                        sourceId = candidate.sourceId,
-                        title = candidate.title,
-                        content = candidate.content,
-                        sourceKind = candidate.sourceKind,
-                        sourceLocator = candidate.sourceLocator,
-                        expectedSourceHash = candidate.expectedSourceHash,
-                        expectedSourceUpdatedAt = candidate.expectedSourceUpdatedAt,
-                        confirmationOrder = requireNotNull(candidate.selectionOrder),
-                        // 勾选某项资料本身就是用户对“本次发送”的明确授权，不再二次打钩。
-                        networkAllowed = true,
-                        sensitive = candidate.sensitive,
-                        sensitiveConfirmed = candidate.sensitiveConfirmed,
-                    )
-                }
+                val selections = state.confirmedSelections()
                 if (viewModel.confirmConversationContext(selections)) {
                     contextConfirmation = null
                     Toast.makeText(context, "已保存下一次请求的参考内容。", Toast.LENGTH_SHORT).show()
@@ -827,204 +737,6 @@ fun DialogRoute(
     }
 }
 
-internal data class DialogContextCandidate(
-    val sourceType: ContextSourceType,
-    val sourceId: String,
-    val title: String,
-    val content: String,
-    val sourceKind: String = "",
-    val sourceLocator: String? = null,
-    val expectedSourceHash: String,
-    val expectedSourceUpdatedAt: Long,
-    val sensitive: Boolean,
-    val selected: Boolean = false,
-    val selectionOrder: Int? = null,
-    val sensitiveConfirmed: Boolean = false,
-    val expanded: Boolean = false,
-)
-
-internal data class DialogContextState(
-    val candidates: List<DialogContextCandidate>,
-) {
-    val selectedItems: List<DialogContextCandidate>
-        get() = candidates
-            .filter { it.selected }
-            .sortedBy { it.selectionOrder ?: Int.MAX_VALUE }
-}
-
-internal fun updateDialogContextCandidate(
-    state: DialogContextState,
-    candidate: DialogContextCandidate,
-): DialogContextState {
-    val current = state.candidates.firstOrNull {
-        it.sourceType == candidate.sourceType && it.sourceId == candidate.sourceId
-    } ?: return state
-    val normalized = when {
-        candidate.selected && !current.selected -> candidate.copy(
-            selectionOrder = (state.candidates.mapNotNull { it.selectionOrder }.maxOrNull() ?: -1) + 1,
-        )
-        !candidate.selected -> candidate.copy(selectionOrder = null)
-        else -> candidate.copy(selectionOrder = current.selectionOrder)
-    }
-    return state.copy(
-        candidates = state.candidates.map {
-            if (it.sourceType == normalized.sourceType && it.sourceId == normalized.sourceId) {
-                normalized
-            } else {
-                it
-            }
-        },
-    )
-}
-
-@Composable
-internal fun DialogContextSelectionDialog(
-    state: DialogContextState,
-    showSensitiveReminder: Boolean,
-    onDismiss: () -> Unit,
-    onChange: (DialogContextCandidate) -> Unit,
-    onOpenLifeKnowledge: (() -> Unit)? = null,
-    lifeAutoSearch: Boolean = false,
-    onLifeAutoSearchChange: ((Boolean) -> Unit)? = null,
-    onConfirm: () -> Unit,
-) {
-    val hasIncompleteSelection = state.selectedItems.any { candidate ->
-        candidate.content.isBlank() ||
-            (candidate.sensitive && !candidate.sensitiveConfirmed)
-    }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("选择本次参考内容") },
-        text = {
-            Column(
-                modifier = Modifier
-                    .heightIn(max = 620.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                if (onOpenLifeKnowledge != null) {
-                    TextButton(onClick = onOpenLifeKnowledge) { Text("Life 笔记") }
-                }
-                if (onLifeAutoSearchChange != null) {
-                    Row(Modifier.fillMaxWidth().toggleable(lifeAutoSearch, role = Role.Checkbox,
-                        onValueChange = onLifeAutoSearchChange).padding(vertical = 8.dp),
-                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Checkbox(lifeAutoSearch, onCheckedChange = null)
-                        Text("自动找 Life 资料")
-                    }
-                }
-                Text(
-                    "资料和个人背景沿用现有确认规则；Skill 资料只会在你主动“带入当前会话”后出现在这里。",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                if (state.candidates.isEmpty()) {
-                    Text("当前没有可选的活跃资料、个人背景或已带入的 Skill 资料。")
-                }
-                state.candidates.forEach { candidate ->
-                    Column(modifier = Modifier.padding(vertical = 4.dp)) {
-                        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                            Checkbox(
-                                checked = candidate.selected,
-                                onCheckedChange = {
-                                    onChange(
-                                        candidate.copy(
-                                            selected = !candidate.selected,
-                                            sensitiveConfirmed = if (candidate.selected) {
-                                                false
-                                            } else {
-                                                candidate.sensitiveConfirmed
-                                            },
-                                        )
-                                    )
-                                },
-                            )
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        onChange(candidate.copy(expanded = !candidate.expanded))
-                                    }
-                                    .padding(vertical = 8.dp),
-                            ) {
-                                Text(candidate.title, style = MaterialTheme.typography.titleSmall)
-                                Text(
-                                    when (candidate.sourceType) {
-                                        ContextSourceType.MATERIAL -> "资料"
-                                        ContextSourceType.PERSONAL_CONTEXT -> "个人背景"
-                                        ContextSourceType.SKILL_KNOWLEDGE -> "Skill 资料"
-                                    },
-                                    style = MaterialTheme.typography.labelMedium,
-                                )
-                                Text(
-                                    if (candidate.expanded) "点击收起内容" else "点击展开内容",
-                                    color = MaterialTheme.colorScheme.primary,
-                                    style = MaterialTheme.typography.labelSmall,
-                                )
-                            }
-                        }
-                        if (candidate.expanded) {
-                            if (candidate.sensitive && !candidate.selected) {
-                                Text(
-                                    "敏感内容已隐藏；选中后可以查看并确认。",
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            } else if (candidate.sourceType == ContextSourceType.SKILL_KNOWLEDGE) {
-                                Text(
-                                    candidate.content,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            } else {
-                                OutlinedTextField(
-                                    value = candidate.content,
-                                    onValueChange = { onChange(candidate.copy(content = it)) },
-                                    label = { Text("本次发送的正文或摘录") },
-                                    minLines = 3,
-                                )
-                            }
-                        } else {
-                            Text(
-                                if (candidate.sensitive) {
-                                    "敏感内容已隐藏；选中后查看并确认。"
-                                } else {
-                                    candidate.content.lineSequence().firstOrNull().orEmpty().take(120)
-                                },
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                            )
-                        }
-                        if (candidate.selected && candidate.sensitive) {
-                            if (showSensitiveReminder) {
-                                Text(
-                                    "这项内容标记为敏感；请确认本次确实需要发送。",
-                                    color = MaterialTheme.colorScheme.error,
-                                )
-                            }
-                            Row {
-                                Checkbox(
-                                    checked = candidate.sensitiveConfirmed,
-                                    onCheckedChange = {
-                                        onChange(candidate.copy(sensitiveConfirmed = it))
-                                    },
-                                )
-                                Text(
-                                    "我已查看并确认发送敏感内容",
-                                    modifier = Modifier.padding(top = 12.dp),
-                                    color = MaterialTheme.colorScheme.error,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onConfirm, enabled = !hasIncompleteSelection) { Text("确认选择") }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
-    )
-}
-
 private fun artifactSaveMessage(result: com.elio.jianyu.domain.RepositoryResult<*>) = when (result) {
     is com.elio.jianyu.domain.RepositoryResult.Success -> if (result.idempotent) "该内容已保存为成果。" else "已保存为正式成果。"
     is com.elio.jianyu.domain.RepositoryResult.Failure -> "成果保存失败，请稍后重试。"
@@ -1035,83 +747,3 @@ private fun materialAttachMessage(result: com.elio.jianyu.domain.RepositoryResul
     is com.elio.jianyu.domain.RepositoryResult.Failure ->
         "资料读取或保存失败；当前支持文本、Markdown、CSV、JSON、HTML 和 DOCX。"
 }
-
-/** 仅处理页面局部交互，不伪造或修改真实业务数据。 */
-internal fun reduceDialogLocalState(
-    currentState: DialogUiState,
-    event: DialogEvent,
-): DialogUiState = when (event) {
-    is DialogEvent.SetDrawerOpen -> currentState.copy(
-        activeOverlay = if (event.open) DialogOverlayType.DRAWER_SESSIONS else DialogOverlayType.NONE,
-    )
-    is DialogEvent.SetOverlay -> currentState.copy(activeOverlay = event.overlay)
-    DialogEvent.DismissOverlay -> currentState.copy(activeOverlay = DialogOverlayType.NONE)
-    DialogEvent.ToggleMoreMenu -> currentState.copy(isMoreMenuOpen = !currentState.isMoreMenuOpen)
-    DialogEvent.DismissMoreMenu -> currentState.copy(isMoreMenuOpen = false)
-    is DialogEvent.InputTextChanged -> currentState.copy(
-        composerState = currentState.composerState.copy(inputText = event.text),
-    )
-    DialogEvent.ClickPlusButton -> currentState.copy(
-        activeOverlay = DialogOverlayType.SHEET_COMPOSER_PLUS_MENU,
-    )
-    DialogEvent.ClickAtButton -> currentState.copy(
-        activeOverlay = DialogOverlayType.SHEET_TARGET_ROLE_SELECT,
-    )
-    is DialogEvent.SelectReplyTargetRole -> currentState.copy(
-        composerState = currentState.composerState.copy(
-            targetRole = event.role,
-            isMultiRoleAnswer = false,
-        ),
-        activeOverlay = DialogOverlayType.NONE,
-    )
-    DialogEvent.SelectMultiRoleAnswer -> currentState.copy(
-        composerState = currentState.composerState.copy(
-            targetRole = null,
-            isMultiRoleAnswer = true,
-        ),
-        activeOverlay = DialogOverlayType.NONE,
-    )
-    DialogEvent.ClearReplyTargetRole -> currentState.copy(
-        composerState = currentState.composerState.copy(
-            targetRole = null,
-            isMultiRoleAnswer = false,
-        ),
-    )
-    is DialogEvent.ClickSkillCard -> {
-        val role = currentState.activeRoles.firstOrNull { it.id == event.skillId }
-        if (role == null) {
-            currentState
-        } else {
-            currentState.copy(
-                activeOverlay = DialogOverlayType.SHEET_SKILL_DETAIL,
-                selectedSkillDetail = SkillRoleDetailUiModel(
-                    role = role,
-                    isInCurrentSession = true,
-                    fullDescription = role.shortDescription,
-                    capabilities = emptyList(),
-                ),
-            )
-        }
-    }
-    DialogEvent.ClickAddSkillCard -> currentState.copy(
-        activeOverlay = DialogOverlayType.SHEET_ADD_SKILL,
-    )
-    is DialogEvent.SearchSessions -> currentState.copy(
-        drawerData = currentState.drawerData.copy(searchQuery = event.query),
-    )
-    is DialogEvent.SearchSkillsToAdd -> currentState.copy(
-        addSkillCatalog = currentState.addSkillCatalog.copy(searchQuery = event.query),
-    )
-    else -> currentState
-}
-
-/** @ 点名与多角色选择只作用于当前一次请求，发送后必须复位。 */
-internal fun clearComposerAfterSubmission(state: DialogComposerState): DialogComposerState =
-    clearComposerReplySelection(state).copy(inputText = "")
-
-/** 切换会话或移除被点名角色时保留草稿，只清除本次回复范围。 */
-internal fun clearComposerReplySelection(state: DialogComposerState): DialogComposerState =
-    state.copy(
-        targetRole = null,
-        isMultiRoleAnswer = false,
-    )
