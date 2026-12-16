@@ -14,8 +14,6 @@ import com.elio.jianyu.domain.ArtifactMessageSourceEntity
 import com.elio.jianyu.domain.ArtifactSources
 import com.elio.jianyu.domain.ConfirmedArtifactEntity
 import com.elio.jianyu.domain.ContextContentHasher
-import com.elio.jianyu.domain.ConfirmedContextItem
-import com.elio.jianyu.domain.ContextSelectionDraft
 import com.elio.jianyu.domain.ContextSourceLifecycle
 import com.elio.jianyu.domain.ContextSourceType
 import com.elio.jianyu.domain.CreateMaterialCommand
@@ -30,11 +28,8 @@ import com.elio.jianyu.domain.MAX_EXECUTION_CONTEXT_CHARACTERS
 import com.elio.jianyu.domain.Material
 import com.elio.jianyu.domain.MaterialFilter
 import com.elio.jianyu.domain.PersonalContextFilter
-import com.elio.jianyu.domain.PrepareExecutionContextCommand
-import com.elio.jianyu.domain.prepareAndRecordConversationContextUsage
 import com.elio.jianyu.domain.RepositoryError
 import com.elio.jianyu.domain.RepositoryResult
-import com.elio.jianyu.data.RoundtableDatabase
 import com.elio.jianyu.domain.SaveIssueCommand
 import com.elio.jianyu.material.MaterialDocumentReadResult
 import com.elio.jianyu.material.MaterialDocumentReader
@@ -51,7 +46,6 @@ import com.elio.jianyu.network.DeepSeekTransport
 import com.elio.jianyu.network.GeminiInteractionsTransport
 import com.elio.jianyu.network.InteractionGenerationConfig
 import com.elio.jianyu.network.geminiInteractionThinkingLevel
-import com.elio.jianyu.network.Tool
 import com.elio.jianyu.network.CreateInteractionRequest
 import com.elio.jianyu.network.outputText
 import com.elio.jianyu.telemetry.PrivacySafeLogger
@@ -83,7 +77,6 @@ import com.elio.jianyu.network.recordConversationPhase
 import com.elio.lifearchive.data.ai.SharedAiRuntime
 import com.elio.lifearchive.domain.ai.AiRequestException
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.encodeToString
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.cancelAndJoin
@@ -118,62 +111,8 @@ import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
-private const val DEFAULT_SESSION_ROLE_COUNT = 2
-private val DEFAULT_SESSION_ROLE_IDS = listOf("naval_ravikant", "richard_feynman")
 private const val DIALOG_ISSUE_ID_PREFIX = "dialog-session-"
-
-internal fun resolveDefaultSessionRoleIds(availableIds: List<String>): List<String> {
-    val available = availableIds.distinct()
-    val preferred = DEFAULT_SESSION_ROLE_IDS.filter { it in available }
-    return (preferred + available.filterNot { it in preferred })
-        .take(DEFAULT_SESSION_ROLE_COUNT)
-}
 private const val DIALOG_STAGE_ID_PREFIX = "dialog-node-"
-
-internal fun materialIsAvailableForConversation(
-    material: Material,
-    formal: FormalConversationContext,
-): Boolean = material.lifecycle == ContextSourceLifecycle.ACTIVE &&
-    material.issueId == formal.issueId &&
-    (material.stageId == null || material.stageId == formal.stageId)
-
-internal fun conversationBaseContextCharacters(
-    messages: List<Message>,
-    targetCharacters: List<Character>,
-    responseMode: TranscriptBuilder.ResponseMode,
-    skillPromptCharacters: Map<String, Int>,
-): Int {
-    return targetCharacters.maxOfOrNull { character ->
-        TranscriptBuilder.build(
-            messages = messages,
-            currentCharacter = character,
-            roundIndex = 0,
-            responseMode = responseMode,
-            includePriorUsers = false,
-        ).length + skillPromptCharacters.getOrDefault(character.id, 0)
-    }?.coerceAtLeast(0) ?: 0
-}
-
-internal fun buildRetryableCharacterIds(
-    failedCharacters: List<String>,
-    timedOutCharacters: List<String>
-): List<String> {
-    val combined = ArrayList<String>(failedCharacters.size + timedOutCharacters.size)
-    for (id in failedCharacters) {
-        if (id !in combined) combined.add(id)
-    }
-    for (id in timedOutCharacters) {
-        if (id !in combined) combined.add(id)
-    }
-    return combined
-}
-
-internal fun remainingRetryableCharacterIds(
-    initialTargetIds: List<String>,
-    completedIds: Set<String>
-): List<String> {
-    return initialTargetIds.filter { id -> id !in completedIds }
-}
 
 /**
  * 对话运行 ViewModel，负责管理会话、消息、Skill 角色状态以及触发 API 逻辑。
@@ -206,11 +145,7 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
     }.getOrNull()
     private val formalizationMutex = Mutex()
     private val formalContexts = ConcurrentHashMap<Long, FormalConversationContext>()
-    private val pendingConversationContexts = ConcurrentHashMap<Long, List<ConversationContextSelection>>()
-    private val activeConversationContexts = ConcurrentHashMap<Long, List<ConversationContextSelection>>()
-    private val activeConversationContextSnapshotIds = ConcurrentHashMap<Long, String>()
-    private val explicitlyConfirmedConversationContextSessions = ConcurrentHashMap.newKeySet<Long>()
-    private var lastConversationContextConfirmationAt = 0L
+    private val contexts = ConversationContexts()
     private val startupPendingCleanupJob: Job = viewModelScope.launch(Dispatchers.IO) {
         try {
             chatRepo.markPendingInterrupted()
@@ -318,11 +253,8 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
         _isRoundtableRunning.value = false
         _typingCharacterIds.value = emptySet()
         _retryableRoundtableState.value = null
-        pendingConversationContexts.clear()
-        activeConversationContexts.clear()
-        activeConversationContextSnapshotIds.clear()
+        contexts.clear(resetConfirmationTime = false)
         _skillSourcesByMessage.value = emptyMap()
-        explicitlyConfirmedConversationContextSessions.clear()
     }
 
     /**
@@ -350,12 +282,8 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
         _currentDetailSkillContent.value = null
         _roundActionState.value = RoundActionState.CONTINUE_ROUND
         formalContexts.clear()
-        pendingConversationContexts.clear()
-        activeConversationContexts.clear()
-        activeConversationContextSnapshotIds.clear()
+        contexts.clear(resetConfirmationTime = true)
         _skillSourcesByMessage.value = emptyMap()
-        explicitlyConfirmedConversationContextSessions.clear()
-        lastConversationContextConfirmationAt = 0L
 
         return roundtableSettingsCleared && conversationPreferencesCleared
     }
@@ -374,7 +302,7 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
         override suspend fun insertMessage(message: Message): Long {
             val formal = ensureFormalConversation(message.chatId)
             val contextualMessage = if (message.senderId == "user") message else message.copy(
-                conversationContextSnapshotIds = activeConversationContextSnapshotIds[message.chatId],
+                conversationContextSnapshotIds = contexts.snapshotIds(message.chatId),
             )
             return chatRepo.insertMessage(
                 if (formal == null) contextualMessage else contextualMessage.copy(
@@ -696,10 +624,7 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
             userMsgIds.forEach { budgetManager.clearQuestion(it) }
 
             chatRepo.deleteSession(sessionId)
-            pendingConversationContexts.remove(sessionId)
-            activeConversationContexts.remove(sessionId)
-            activeConversationContextSnapshotIds.remove(sessionId)
-            explicitlyConfirmedConversationContextSessions.remove(sessionId)
+            contexts.remove(sessionId)
             formalContexts.remove(sessionId)
             _archivedSessionIds.value = conversationPreferences.clearSession(sessionId)
             if (_retryableRoundtableState.value?.sessionId == sessionId) {
@@ -1036,44 +961,15 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
         materials to personal
     }
 
-    /**
-     * 只保存下一次请求的确认草稿；真正消费发生在 Repository 验证与 usage 原子落地成功之后。
-     * 任一条无联网授权/敏感确认/来源版本信息时整体拒绝，不能静默丢项继续。
-     */
     override fun confirmConversationContext(selections: List<ConversationContextSelection>): Boolean {
         val sessionId = _currentSessionId.value ?: return false
-        if (selections.isEmpty()) {
-            pendingConversationContexts.remove(sessionId)
-            explicitlyConfirmedConversationContextSessions.add(sessionId)
-            return true
-        }
-        val valid = selections.all { selection ->
-            selection.content.isNotBlank() &&
-                selection.expectedSourceHash.isNotBlank() &&
-                (
-                    selection.sourceType == ContextSourceType.SKILL_KNOWLEDGE ||
-                        selection.expectedSourceUpdatedAt > 0L
-                    ) &&
-                selection.networkAllowed &&
-                (!selection.sensitive || selection.sensitiveConfirmed)
-        } &&
-            selections.all { it.confirmationOrder >= 0 } &&
-            selections.map { it.confirmationOrder }.distinct().size == selections.size &&
-            selections.map { it.sourceType to it.sourceId }.distinct().size == selections.size
-        if (!valid) {
-            _errorMessage.value = "参考内容确认不完整，请检查正文和敏感内容确认。"
-            return false
-        }
-        val now = System.currentTimeMillis().coerceAtLeast(1L)
-        val confirmedAt = maxOf(now, lastConversationContextConfirmationAt + 1L)
-        lastConversationContextConfirmationAt = confirmedAt
-        pendingConversationContexts[sessionId] = selections.map { it.copy(confirmedAt = confirmedAt) }
-        explicitlyConfirmedConversationContextSessions.add(sessionId)
-        return true
+        val confirmed = contexts.confirm(sessionId, selections)
+        if (!confirmed) _errorMessage.value = "参考内容确认不完整，请检查正文和敏感内容确认。"
+        return confirmed
     }
 
     override fun currentConversationContextSelections(): List<ConversationContextSelection> =
-        _currentSessionId.value?.let(pendingConversationContexts::get).orEmpty()
+        _currentSessionId.value?.let(contexts::pending).orEmpty()
 
     override fun addSkillKnowledgeToCurrentConversation(
         selection: SkillKnowledgeSelection,
@@ -1089,7 +985,7 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
         ) {
             return false
         }
-        val existing = pendingConversationContexts[sessionId].orEmpty()
+        val existing = contexts.pending(sessionId)
             .filterNot {
                 it.sourceType == ContextSourceType.SKILL_KNOWLEDGE &&
                     it.sourceId == selection.documentId
@@ -1114,7 +1010,7 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
     }
 
     override fun currentActiveConversationContextSelections(): List<ConversationContextSelection> =
-        _currentSessionId.value?.let(activeConversationContexts::get).orEmpty()
+        _currentSessionId.value?.let(contexts::active).orEmpty()
 
     private suspend fun preparePendingConversationContext(
         sessionId: Long,
@@ -1122,15 +1018,8 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
         targetCharacterIds: List<String>,
         responseMode: TranscriptBuilder.ResponseMode,
     ): RepositoryResult<List<ConversationContextSelection>> {
-        val explicitlyConfirmed = sessionId in explicitlyConfirmedConversationContextSessions
-        val captured = pendingConversationContexts[sessionId].orEmpty()
-        if (captured.isEmpty()) {
-            activeConversationContextSnapshotIds[sessionId] = "[]"
-            if (explicitlyConfirmed) {
-                explicitlyConfirmedConversationContextSessions.remove(sessionId)
-            }
-            return RepositoryResult.Success(emptyList())
-        }
+        val captured = contexts.capture(sessionId)
+        if (captured.isEmpty()) return RepositoryResult.Success(emptyList())
 
         val repository = formalRepository ?: return RepositoryResult.Failure(
             RepositoryError.CompatibilityFailure(
@@ -1157,98 +1046,9 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
                     .length + thinkingDirectiveLength
                 )
         }
-        val confirmationAt = captured.maxOf { it.confirmedAt }
-        val preparedAt = maxOf(System.currentTimeMillis(), confirmationAt).coerceAtLeast(1L)
-        val items = captured.map { selection ->
-            ConfirmedContextItem(
-                sourceType = selection.sourceType,
-                sourceId = selection.sourceId,
-                title = selection.title,
-                sourceKind = selection.sourceKind,
-                sourceLocator = selection.sourceLocator,
-                content = selection.content,
-                contentHash = ContextContentHasher.hash(selection.content),
-                expectedSourceHash = selection.expectedSourceHash,
-                expectedSourceUpdatedAt = selection.expectedSourceUpdatedAt,
-                confirmationOrder = selection.confirmationOrder,
-                userConfirmedAt = selection.confirmedAt,
-                networkAllowed = selection.networkAllowed,
-                sensitive = selection.sensitive,
-                sensitiveConfirmed = selection.sensitiveConfirmed,
-            )
+        return contexts.recordUsage(sessionId, questionRunId, captured, repository, formal) {
+            conversationBaseContextCharacters(messages, targetCharacters, responseMode, skillPromptCharacters)
         }
-        val scopeId = "dialog-question-" + questionRunId + "-confirmation-" + confirmationAt
-        val result = repository.prepareAndRecordConversationContextUsage(
-            command = PrepareExecutionContextCommand(
-                draft = ContextSelectionDraft(
-                    issueId = formal.issueId,
-                    stageId = formal.stageId,
-                    runId = scopeId + "-validation",
-                    baseContextCharacters = conversationBaseContextCharacters(
-                        messages = messages,
-                        targetCharacters = targetCharacters,
-                        responseMode = responseMode,
-                        skillPromptCharacters = skillPromptCharacters,
-                    ),
-                    items = items,
-                    confirmed = true,
-                ),
-                preparedAt = preparedAt,
-            ),
-            usageScopeId = scopeId,
-        )
-        return when (result) {
-            is RepositoryResult.Failure -> result
-            is RepositoryResult.Success -> {
-                val originalBySource = captured.associateBy { it.sourceType to it.sourceId }
-                val validated = result.value.preparation.items.map { item ->
-                    val original = requireNotNull(originalBySource[item.sourceType to item.sourceId])
-                    original.copy(
-                        title = item.title,
-                        content = item.content,
-                        sensitive = item.sensitive,
-                    )
-                }
-                activeConversationContextSnapshotIds[sessionId] = Json.encodeToString(
-                    validated.map { item ->
-                        val kind = when (item.sourceType) {
-                            ContextSourceType.MATERIAL -> "material"
-                            ContextSourceType.PERSONAL_CONTEXT -> "personal"
-                            ContextSourceType.SKILL_KNOWLEDGE -> "skill-knowledge"
-                        }
-                        "$scopeId:$kind:${item.sourceId}"
-                    },
-                )
-                pendingConversationContexts.remove(sessionId, captured)
-                explicitlyConfirmedConversationContextSessions.remove(sessionId)
-                RepositoryResult.Success(validated, idempotent = result.idempotent)
-            }
-        }
-    }
-
-    private fun conversationContextFailureMessage(error: RepositoryError): String = when (error) {
-        is RepositoryError.ConstraintViolation -> when (error.constraintCode) {
-            "source_stale" -> "所选资料或个人背景已更新，请重新打开参考内容并再次确认。"
-            "source_disabled",
-            "source_archived",
-            "source_deleted",
-            "source_purged",
-            "source_not_found" -> "所选资料或个人背景当前不可用，请重新选择。"
-            "context_too_large" -> "本次参考内容过长，请缩短摘录或减少选择后再试。"
-            "network_not_allowed" -> "参考内容的本次发送设置异常，请重新选择后再试。"
-            "sensitive_confirmation_required" -> "敏感内容需要本次再次确认后才能发送。"
-            "content_empty",
-            "content_hash_mismatch",
-            "duplicate_source" -> "参考内容已变化或存在重复，请重新检查并确认。"
-            else -> "参考内容暂时无法用于本次请求，请重新确认后再试。"
-        }
-        is RepositoryError.InvalidState -> "当前会话状态不允许使用所选参考内容，请刷新后重试。"
-        is RepositoryError.NotFound -> "当前会话或参考内容已经不存在，请刷新后重试。"
-        is RepositoryError.CompatibilityFailure -> "当前版本暂时无法安全准备参考内容，请稍后重试。"
-        is RepositoryError.StorageFailure -> "本地参考内容暂时无法保存使用记录，请稍后重试。"
-        is RepositoryError.AlreadyExists,
-        is RepositoryError.IdempotencyConflict ->
-            "本次参考内容确认与已有记录冲突，请重新确认后再试。"
     }
 
     override suspend fun saveMessageAsArtifact(messageId: Long): RepositoryResult<ConfirmedArtifactEntity> =
@@ -1377,19 +1177,6 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
                 RepositoryError.CompatibilityFailure("create_material", "repository_unavailable")
             )
         }
-
-    private fun appendSelectedConversationContext(prompt: String, selected: List<ConversationContextSelection>): String {
-        if (selected.isEmpty()) return prompt
-        return buildString {
-            append(prompt)
-            append("\n\n=== 用户本次明确选择的资料/个人背景/Skill 资料 ===\n")
-            selected.forEach { item ->
-                append("--- ${item.title}（${item.sourceType.storageValue}）---\n")
-                append(item.content).append('\n')
-            }
-            append("=== 以上内容仅作为本次请求的明确输入，不代表其他 Skill 角色的默认结论 ===")
-        }
-    }
 
     private fun sha256Hex(value: String): String =
         MessageDigest.getInstance("SHA-256")
@@ -1645,12 +1432,7 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
                 // 不同批次的失败角色可能使用不同资料，分别恢复，不能互相覆盖。
                 val results = contextGroups.map { (snapshotIds, characterIds) ->
                     val requestContext = requireNotNull(restoredContexts[snapshotIds])
-                    activeConversationContextSnapshotIds[sessionId] = snapshotIds ?: "[]"
-                    if (requestContext.isEmpty()) {
-                        activeConversationContexts.remove(sessionId)
-                    } else {
-                        activeConversationContexts[sessionId] = requestContext
-                    }
+                    contexts.restoreRetry(sessionId, snapshotIds, requestContext)
                     orchestrator.runRoundtableSequence(
                         sessionId = sessionId,
                         questionRunId = questionRunId,
@@ -1762,11 +1544,7 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
         // 快照 ID 随角色消息落库，重试不依赖 ViewModel 内存，也不消费后来选择的资料。
         _isRoundtableRunning.value = true
         _errorMessage.value = null
-        if (contextSelections.isEmpty()) {
-            activeConversationContexts.remove(sessionId)
-        } else {
-            activeConversationContexts[sessionId] = contextSelections
-        }
+        contexts.activate(sessionId, contextSelections)
         try {
             val result = withTimeout(ConversationTimeouts.sequenceMs(targetCharacterIds.size)) {
                 orchestrator.runRoundtableSequence(
@@ -1830,7 +1608,7 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
         val context = getApplication<Application>().applicationContext
         val options = requireNotNull(currentCoroutineContext()[RoleAnswerOptions])
         val sessionId = question.chatId
-        val selected = activeConversationContexts[sessionId].orEmpty()
+        val selected = contexts.active(sessionId)
         val selectedSkillIds = selected.asSequence().filter {
             it.sourceType == ContextSourceType.SKILL_KNOWLEDGE && it.sourceKind == character.id
         }.map { it.sourceId }.toSet()
@@ -1850,212 +1628,8 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
         val configuration = AiManager.configuration(context).configuration.value
         val model = options.model
         check(attemptPlan.single().provider == model.provider) { "本轮没有与模型对应的 API Key" }
-        var allSearchInfoText = ""
-        val retrievalStarted = System.currentTimeMillis()
-        val retrievalCompleted = if (options.search == SearchMode.OFF) true else withTimeoutOrNull(ConversationTimeouts.RETRIEVAL_MS) {
-            withContext(ConversationKeyContext(null)) {
-                val retrievalQuery = question.text
-                val mode = options.search
-
-                if (mode != SearchMode.OFF) {
-                    val brokerPrompt = when (mode) {
-                        SearchMode.AUTO -> """
-                            你是一个联网检索决策代理。
-                            请判断当前问题是否依赖最新实时信息、新闻或外部可核验事实。
-                            如果需要，将 needSearch 设为 true，并给出 1-3 个精准 searchQueries；
-                            如果不需要，将 needSearch 设为 false 且 searchQueries 为空数组。
-
-                            【对话上下文】
-                            $promptWithContext
-
-                            【输出规范】
-                            只返回纯 JSON：
-                            {
-                              "needSearch": true,
-                              "searchQueries": ["关键词1", "关键词2"]
-                            }
-                        """.trimIndent()
-
-                        SearchMode.ON -> """
-                            你是一个联网检索决策代理。当前用户已强制开启联网搜索。
-                            needSearch 必须为 true，并根据当前问题给出 1-3 个精准 searchQueries。
-
-                            【对话上下文】
-                            $promptWithContext
-
-                            【输出规范】
-                            只返回纯 JSON：
-                            {
-                              "needSearch": true,
-                              "searchQueries": ["关键词1"]
-                            }
-                        """.trimIndent()
-
-                        SearchMode.OFF -> error("关闭联网时不得调用联网决策 Broker")
-                    }
-
-                    val brokerModel = configuration.modelFor(AiUseCase.MATERIAL_BROKER)
-                    val brokerPlan = AiManager.keys(context, brokerModel.provider).createAttemptPlan(sessionId)
-                    val brokerText = try {
-                        when (brokerModel.provider) {
-                            AiProvider.GEMINI -> GeminiRestTransport.createInteraction(
-                                context = context,
-                                request = CreateInteractionRequest(
-                                    model = brokerModel.modelId,
-                                    input = JsonPrimitive(brokerPrompt),
-                                    systemInstruction = "只负责联网检索决策；不要选择或请求任何本地 Skill 文件。",
-                                ),
-                                sessionId = sessionId,
-                                attemptPlan = brokerPlan,
-                                tracker = tracker,
-                                operationName = "WebDecision",
-                                isRequired = false,
-                                reserveForRequired = 0,
-                            ).outputText
-                            AiProvider.DEEPSEEK -> DeepSeekTransport.createChatCompletion(
-                                context = context,
-                                sessionId = sessionId,
-                                attemptPlan = brokerPlan,
-                                model = brokerModel,
-                                systemInstruction = "只负责联网检索决策；不要选择或请求任何本地 Skill 文件。",
-                                userContent = brokerPrompt,
-                                operationName = "WebDecision",
-                                tracker = tracker,
-                            ).choices.firstOrNull()?.message?.content.orEmpty()
-                        }
-                    } catch (error: CancellationException) {
-                        throw error
-                    } catch (error: Exception) {
-                        PrivacySafeLogger.e("RoundtableViewModel", "Web decision request failed", error)
-                        ""
-                    }
-
-                    val cleanedReply = brokerText
-                        .replace("```json", "")
-                        .replace("```", "")
-                        .trim()
-
-                    val decision = try {
-                        if (cleanedReply.isNotBlank()) {
-                            kotlinx.serialization.json.Json {
-                                ignoreUnknownKeys = true
-                            }.decodeFromString<BrokerDecision>(cleanedReply)
-                        } else {
-                            BrokerDecision()
-                        }
-                    } catch (_: Exception) {
-                        PrivacySafeLogger.w(
-                            "RoundtableViewModel",
-                            "Web decision response was not valid JSON; using bounded fallback parsing"
-                        )
-                        val needSearch = cleanedReply.contains("\"needSearch\"\\s*:\\s*true".toRegex())
-                        val searchQueries = runCatching {
-                            val pattern = "\"searchQueries\"\\s*:\\s*\\[([^\\]]+)\\]".toRegex()
-                            val arrayContent = pattern.find(cleanedReply)?.groupValues?.get(1).orEmpty()
-                            if (arrayContent.isBlank()) emptyList() else {
-                                "\"([^\"]+)\"".toRegex()
-                                    .findAll(arrayContent)
-                                    .map { it.groupValues[1] }
-                                    .toList()
-                            }
-                        }.getOrDefault(emptyList())
-                        BrokerDecision(needSearch = needSearch, searchQueries = searchQueries)
-                    }
-
-                    PrivacySafeLogger.d(
-                        "RoundtableViewModel",
-                        "Web decision (search=${decision.needSearch}, queries=${decision.searchQueries.size})"
-                    )
-
-                    var finalNeedSearch = decision.needSearch
-                    val finalQueries = decision.searchQueries
-                        .map { it.trim() }
-                        .filter { it.isNotBlank() }
-                        .distinct()
-                        .take(budget.maxSearchQueriesPerCharacter)
-                        .toMutableList()
-
-                    if (mode == SearchMode.ON) {
-                        finalNeedSearch = true
-                        if (finalQueries.isEmpty()) {
-                            finalQueries.add(retrievalQuery.ifBlank { "最新进展" })
-                        }
-                    }
-
-                    val searchInfos = mutableListOf<String>()
-                    if (finalNeedSearch) {
-                        val searchModel = configuration.modelFor(AiUseCase.WEB_GROUNDING)
-                        val searchPlan = AiManager.keys(context, searchModel.provider).createAttemptPlan(sessionId)
-                        for ((index, query) in finalQueries.withIndex()) {
-                            PrivacySafeLogger.d(
-                                "RoundtableViewModel",
-                                "Starting web grounding request ${index + 1}/${finalQueries.size}"
-                            )
-                            val searchRequest = CreateInteractionRequest(
-                                model = searchModel.modelId,
-                                input = JsonPrimitive(
-                                    "请针对以下搜索任务进行联网搜索并给出详细总结：\n任务：$query\n对话背景：$promptWithContext"
-                                ),
-                                tools = listOf(Tool(type = "google_search"))
-                            )
-
-                            val searchResponse = try {
-                                GeminiRestTransport.createInteraction(
-                                    context = context,
-                                    request = searchRequest,
-                                    sessionId = sessionId,
-                                    attemptPlan = searchPlan,
-                                    tracker = tracker,
-                                    operationName = "GoogleSearch-${index + 1}",
-                                    isRequired = false,
-                                    reserveForRequired = 0
-                                )
-                            } catch (error: CancellationException) {
-                                throw error
-                            } catch (error: Exception) {
-                                PrivacySafeLogger.e(
-                                    "RoundtableViewModel",
-                                    "Web grounding request ${index + 1} failed",
-                                    error
-                                )
-                                null
-                            }
-
-                            if (searchResponse != null) {
-                                val searchReplyText = searchResponse.outputText
-                                val annotations = searchResponse.steps
-                                    .filter { it.type == "model_output" }
-                                    .flatMap { step -> step.content }
-                                    .flatMap { item -> item.annotations.orEmpty() }
-
-                                val searchInfo = StringBuilder()
-                                searchInfo.append("\n【联网搜索结果 #${index + 1}】\n")
-                                searchInfo.append("搜索任务：$query\n")
-                                searchInfo.append("搜索总结：\n$searchReplyText\n")
-                                if (annotations.isNotEmpty()) {
-                                    searchInfo.append("参考来源：\n")
-                                    annotations.forEach { item ->
-                                        val title = item.title ?: "未知来源"
-                                        val uri = item.url
-                                        if (!uri.isNullOrBlank()) searchInfo.append("- [$title]($uri)\n")
-                                    }
-                                }
-                                searchInfos.add(searchInfo.toString())
-                            }
-                        }
-                    }
-
-                    if (searchInfos.isNotEmpty()) {
-                        allSearchInfoText =
-                            "\n\n=== 联网接地搜索资料 ===\n" + searchInfos.joinToString("\n")
-                    }
-                }
-                true
-            }
-        } ?: false
-        if (options.search != SearchMode.OFF) {
-            recordConversationPhase("web_retrieval", System.currentTimeMillis() - retrievalStarted, retrievalCompleted)
-        }
+        val allSearchInfoText = RoundtableWebRetrieval(context, sessionId, configuration, tracker)
+            .retrieve(options.search, question.text, promptWithContext, budget.maxSearchQueriesPerCharacter)
 
         val fixedInstruction = buildString {
             append(mainSkillPrompt)
@@ -2169,12 +1743,6 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
         return result
     }
 
-    private fun thinkingIntensityDirective(intensity: String): String = when (intensity) {
-        "极简" -> "优先直接结论与必要依据，保持简洁，不展开次要分支。"
-        "深度" -> "充分检查关键假设、证据、适用条件与风险，再给出结构化结论。"
-        else -> "给出清晰结论、核心依据、主要条件与可执行下一步。"
-    }
-
     override fun applyCharacterGroup(group: com.elio.jianyu.domain.CharacterGroup) {
         viewModelScope.launch(Dispatchers.IO) {
             val activeIds = group.characterIds.split(",").map { it.trim() }.toSet()
@@ -2278,54 +1846,3 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
     private fun isCurrentSessionNavigation(version: Long, sessionId: Long): Boolean =
         version == sessionNavigationVersion && _currentSessionId.value == sessionId
 }
-
-internal fun roundtableThinkingLevel(intensity: String): String = when (intensity) {
-    "极简" -> "minimal"
-    "深度" -> "high"
-    else -> "medium"
-}
-
-/** 点名回复只能落到当前会话阵容；未点名时保持阵容顺序并去重。 */
-internal fun resolveRequestedSkillRoleIds(
-    participantIds: List<String>,
-    targetCharacterId: String?,
-): List<String> {
-    val distinctParticipantIds = participantIds.distinct()
-    return if (targetCharacterId == null) {
-        distinctParticipantIds
-    } else {
-        distinctParticipantIds.filter { it == targetCharacterId }
-    }
-}
-
-internal fun buildRoundtableFeedback(
-    result: OrchestrationResult,
-    budget: RoundtableBudget
-): String? {
-    val notices = mutableListOf<String>()
-    if (result.isLimitExceeded) {
-        notices += "本次请求最多由 ${budget.maxCharactersPerQuestion} 位 Skill 角色回答。"
-    }
-    val completedCount = result.completedCharacters.size
-    val failedCount = result.failedCharacters.size
-    val timedOutCount = result.timedOutCharacters.size
-    if (failedCount > 0) {
-        notices += when {
-            completedCount == 0 && timedOutCount == failedCount ->
-                "本次请求的 Skill 角色均未能在规定时间内完成回答，请稍后重试。"
-            completedCount == 0 ->
-                "本次请求的 Skill 角色均未能完成回答，请检查网络或 API Key 后重试。"
-            timedOutCount > 0 ->
-                "已保留 ${completedCount} 位 Skill 角色的回复；另有 ${failedCount} 位未完成，其中 ${timedOutCount} 位超时。"
-            else ->
-                "已保留 ${completedCount} 位 Skill 角色的回复；另有 ${failedCount} 位未完成。"
-        }
-    }
-    return notices.takeIf { it.isNotEmpty() }?.joinToString("\n")
-}
-
-@kotlinx.serialization.Serializable
-data class BrokerDecision(
-    val needSearch: Boolean = false,
-    val searchQueries: List<String> = emptyList(),
-)
