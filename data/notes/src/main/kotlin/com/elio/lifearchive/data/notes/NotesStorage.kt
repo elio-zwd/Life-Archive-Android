@@ -56,12 +56,7 @@ class NotesStorage private constructor(
     private val changes = MutableStateFlow(0L)
     @Volatile private var knowledgeEpoch = 0L
     private val activityProgress = MutableStateFlow<LibraryProgress?>(null)
-    private data class CachedAnalysis(
-        val analysis: com.elio.lifearchive.core.document.DocumentAnalysis,
-        val lowercase: String,
-        var hiddenRanges: List<IntRange>? = null,
-    )
-    private val analysisCache = mutableMapOf<String, CachedAnalysis>()
+    private val analysisCache = NoteAnalysisCache()
     private val state = Room.databaseBuilder(context, StateDatabase::class.java, File(root, "state.db").absolutePath)
         .openHelperFactory(PreservingStateOpenHelperFactory()).addMigrations(object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
@@ -97,21 +92,6 @@ class NotesStorage private constructor(
 
     companion object {
         private const val MAX_COVER_BYTES = 8L * 1024 * 1024
-        private val excerptFences = Regex("(?m)^ {0,3}(`{3,}|~{3,})([^\\r\\n]*)").toPattern()
-        private val excerptInlineCode = Regex("(?<!`)(`+)(?!`)([^`]*?)\\1(?!`)").toPattern()
-        private val excerptBackticks = Regex("(?<!`)`+(?!`)").toPattern()
-        private val excerptIndented = Regex("(?m)^(?: {4}|\\t)[^\\r\\n]*").toPattern()
-        private val excerptWikiImage = Regex("!\\[\\[[^]\\r\\n]+]]")
-        private val excerptMarkdownImage = Regex("!\\[[^]\\r\\n]*]\\((?:[^()\\r\\n]|\\([^()\\r\\n]*\\))*\\)")
-        private val excerptWikiLink = Regex("\\[\\[([^]\\r\\n]+)]]")
-        private val excerptMarkdownLink = Regex("\\[([^]\\r\\n]+)]\\((?:[^()\\r\\n]|\\([^()\\r\\n]*\\))*\\)")
-        private val excerptHtml = Regex("<[^>]*>")
-        private val excerptQuote = Regex("(?m)^ {0,3}(?:>[ \\t]*)+")
-        private val excerptLinePrefix = Regex("(?m)^[ \\t]*(?:#{1,6}[ \\t]+|(?:[-+*]|\\d+[.)])[ \\t]+(?:\\[[ xX]](?:[ \\t]+|$))?)")
-        private val excerptFormatting = Regex("\\*\\*|__|~~|==|`|\\*")
-        private val excerptWhitespace = Regex("\\s+")
-        private val imageExtension = Regex("(?i)\\.(?:png|jpe?g|gif|webp|bmp|heic|heif|avif|svg)$")
-        private val linkScheme = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*:")
 
         fun open(context: Context, directory: File, gate: StorageGate): NotesStorage {
             check(directory.isDirectory || directory.mkdirs())
@@ -124,7 +104,6 @@ class NotesStorage private constructor(
 
     override fun close() { state.close(); index.close() }
 
-    private fun NoteRecord.summary() = NoteSummary(NoteId(id), LibraryPath(path), DocumentVersion(version), indexPending)
     private fun digest(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
     private fun safeFile(base: File, path: LibraryPath): File = File(base, path.value).also {
         require(it.canonicalPath.startsWith(base.canonicalPath + File.separator)) { "路径超出库目录" }
@@ -187,7 +166,7 @@ class NotesStorage private constructor(
         fault("index")
         val text = RawDocument.fromUtf8(documentFile(record).readBytes()).text
         index.projections().put(IndexRecord(record.id, record.version, text))
-        analysisCache.remove("${record.id}:${record.version}")
+        analysisCache.invalidate(record)
         state.notes().put(record.copy(indexPending = false))
         true
     } catch (e: CancellationException) { throw e } catch (_: Exception) { false }
@@ -639,66 +618,6 @@ class NotesStorage private constructor(
     }
 
     private fun attachmentPaths(): List<String> = attachments.walkTopDown().filter { it.isFile }.map { it.relativeTo(attachments).invariantSeparatorsPath }.toList()
-    private fun validateNamespace(files: List<String>, folders: List<String>) {
-        val checked = mutableListOf<String>()
-        files.forEach { require(LibraryPath.isValid(it) && !LibraryPath.conflicts(it, checked)) { "资料路径存在大小写或文件/目录冲突：$it" }; checked += it }
-        folders.distinct().forEach { folder ->
-            val marker = "$folder/.folder"
-            require(LibraryPath.isValid(folder) && !LibraryPath.conflicts(marker, checked)) { "笔记本路径冲突：$folder" }
-            checked += marker
-        }
-    }
-    private fun resolvePath(from: String, target: String, paths: List<String>, syntax: LinkSyntax = LinkSyntax.WIKI): List<String> {
-        val path = DocumentAnalyzer.decode(target.substringBefore('#')).removePrefix("/")
-        if (path.isEmpty()) return listOf(from)
-        if (Regex("^[a-zA-Z][a-zA-Z0-9+.-]*:").containsMatchIn(path)) return emptyList()
-        val parent = from.substringBeforeLast('/', "")
-        val relative = DocumentAnalyzer.normalizedPath(if (parent.isEmpty()) path else "$parent/$path")
-        val absolute = DocumentAnalyzer.normalizedPath(path)
-        val candidates = when {
-            target.startsWith('/') -> listOf(absolute)
-            syntax != LinkSyntax.WIKI || path.startsWith("./") || path.startsWith("../") -> listOf(relative)
-            '/' !in path -> return paths.filter { it.substringAfterLast('/').let { name -> name.equals(path, true) || name.removeSuffix(".md").equals(path, true) } }
-            else -> listOf(absolute, relative)
-        }
-        for (candidate in candidates.filterNotNull().distinct()) {
-            val matches = paths.filter { it.equals(candidate, true) || (!candidate.endsWith(".md", true) && it.equals("$candidate.md", true)) }
-            if (matches.isNotEmpty()) return matches
-        }
-        return emptyList()
-    }
-    private fun rewrite(source: String, from: String, newFrom: String, paths: List<String>, mapping: Map<String, String>): String {
-        var result = source
-        DocumentAnalyzer.analyze(source).links.asReversed().forEach { link ->
-            val found = resolvePath(from, link.target, paths, link.syntax)
-            require(found.size <= 1 || found.none { it in mapping }) { "存在歧义引用：${link.target}，请先明确路径" }
-            if (found.size != 1) return@forEach
-            val oldTarget = found.single()
-            val newTarget = mapping[oldTarget] ?: oldTarget
-            if (oldTarget == newTarget && from == newFrom) return@forEach
-            val newPaths = paths.map { mapping[it] ?: it }
-            if (oldTarget == newTarget && resolvePath(newFrom, link.target, newPaths, link.syntax) == listOf(newTarget)) return@forEach
-            val original = source.substring(link.start, link.end)
-            val fragment = (if ('#' in original) original.substringAfter('#') else link.target.substringAfter('#', "")).let { if (it.isEmpty()) "" else "#$it" }
-            val originalPath = link.target.substringBefore('#')
-            if (originalPath.isEmpty()) return@forEach
-            if (link.mermaidNode != null) {
-                val nodeTarget = if (originalPath.endsWith(".md", true)) newTarget else newTarget.removeSuffix(".md")
-                val label = "\"" + (nodeTarget + fragment).replace("\"", "#quot;") + "\""
-                result = result.replaceRange(link.start, link.end, if (link.implicitNode) "${link.mermaidNode}[$label]" else label)
-                return@forEach
-            }
-            var destination = if (originalPath.startsWith('/')) "/$newTarget" else if (link.wiki && !originalPath.startsWith("./") && !originalPath.startsWith("../")) newTarget else {
-                val parent = java.nio.file.Paths.get(newFrom).parent ?: java.nio.file.Paths.get("")
-                parent.relativize(java.nio.file.Paths.get(newTarget)).toString().replace('\\', '/')
-            }
-            if (link.wiki && !DocumentAnalyzer.decode(originalPath).endsWith(".md", true)) destination = destination.removeSuffix(".md")
-            if (DocumentAnalyzer.decode(originalPath) == destination) return@forEach
-            if (!link.wiki) destination = DocumentAnalyzer.encode(destination)
-            result = result.replaceRange(link.start, link.end, destination + fragment)
-        }
-        return result
-    }
     private suspend fun ensureNoDraft(record: NoteRecord) {
         val file = draftFile(record.id)
         if (file.exists()) {
@@ -774,88 +693,6 @@ class NotesStorage private constructor(
     @Serializable private data class ImportManifest(val folder: String, val paths: List<String>, val unresolved: List<String>)
     private fun importDirectory(token: String): File { require(UUID.fromString(token).toString() == token); return File(root, "imports/$token") }
 
-    private data class IndexedLibraryNote(
-        val record: NoteRecord,
-        val raw: String,
-        val cached: CachedAnalysis,
-    ) {
-        val analysis get() = cached.analysis
-        val lowercase get() = cached.lowercase
-    }
-
-    private fun indexedLibraryNote(record: NoteRecord, projection: IndexRecord?): IndexedLibraryNote {
-        val current = projection?.takeIf { it.version == record.version }
-        val raw = current?.rawText.orEmpty()
-        val key = "${record.id}:${record.version}"
-        val cached = if (current != null) analysisCache.getOrPut(key) { CachedAnalysis(DocumentAnalyzer.analyze(raw), raw.lowercase(Locale.ROOT)) }
-            else CachedAnalysis(DocumentAnalyzer.analyze(""), "")
-        return IndexedLibraryNote(record, raw, cached)
-    }
-
-    private fun IndexedLibraryNote.asLibraryNote(words: List<String> = emptyList()): LibraryNote = LibraryNote(
-        summary = record.summary(),
-        pinned = record.pinned,
-        created = record.created,
-        modified = record.modified,
-        deleted = record.deleted,
-        tags = analysis.tags,
-        title = analysis.title,
-        matchOffset = words.firstOrNull()?.let { lowercase.indexOf(it).coerceAtLeast(0) } ?: 0,
-        propertyTags = analysis.propertyTags,
-        excerpt = excerpt(raw, analysis, words, cached),
-        thumbnail = thumbnail(raw, analysis),
-        cover = record.coverAttachment?.let { NoteCover.Attachment(LibraryPath(it)) }
-            ?: NoteCover.Preset(CoverPreset.entries.firstOrNull { it.key == record.coverPreset } ?: CoverPreset.MOUNTAIN),
-        contentTimes = runCatching { NoteTimes.read(raw) }.getOrDefault(ContentTimes()),
-        timeUncertain = record.timeUncertain || runCatching { NoteTimes.read(raw) }.isFailure,
-    )
-
-    private fun excerpt(
-        raw: String,
-        analysis: com.elio.lifearchive.core.document.DocumentAnalysis,
-        words: List<String>,
-        cached: CachedAnalysis,
-        focus: Int? = null,
-    ): String {
-        var bodyStart = DocumentAnalyzer.yaml(raw)?.last?.plus(1) ?: if (raw.startsWith('\uFEFF')) 1 else 0
-        val firstHeading = analysis.headings.firstOrNull()
-        if (focus == null && firstHeading != null && firstHeading.start >= bodyStart && raw.substring(bodyStart, firstHeading.start).isBlank()) {
-            bodyStart = firstHeading.end
-        }
-        while (bodyStart < raw.length) {
-            val lineEnd = raw.indexOf('\n', bodyStart).let { if (it < 0) raw.length else it }
-            if (raw.substring(bodyStart, lineEnd).isNotBlank()) break
-            bodyStart = (lineEnd + 1).coerceAtMost(raw.length)
-        }
-        val hit = focus ?: words.firstNotNullOfOrNull { word -> raw.indexOf(word, bodyStart, ignoreCase = true).takeIf { it >= 0 } }
-        var start = if (hit == null) bodyStart else (hit - 60).coerceAtLeast(bodyStart)
-        var end = if (hit == null) (bodyStart + 320).coerceAtMost(raw.length) else (hit + 160).coerceAtMost(raw.length)
-        // 子串边界不能拆开代理对，否则摘要中会出现损坏的字符。
-        if (start > 0 && start < raw.length && raw[start].isLowSurrogate() && raw[start - 1].isHighSurrogate()) start--
-        if (end > 0 && end < raw.length && raw[end].isLowSurrogate() && raw[end - 1].isHighSurrogate()) end++
-        val (source, codeParts) = protectExcerptCode(raw, bodyStart, start, end, cached)
-        var text = excerptWikiImage.replace(source, " ")
-        text = excerptMarkdownImage.replace(text, " ")
-        text = excerptWikiLink.replace(text) { it.groupValues[1].substringAfter('|', it.groupValues[1]) }
-        text = excerptMarkdownLink.replace(text) { it.groupValues[1] }
-        text = excerptHtml.replace(text, " ")
-        text = excerptQuote.replace(text, "")
-        text = excerptLinePrefix.replace(text, "")
-        text = excerptFormatting.replace(text, "")
-        codeParts.forEachIndexed { index, value -> text = text.replace("\uE000${index}\uE001", value) }
-        text = excerptWhitespace.replace(text, " ").trim()
-        val limited = text.take(160)
-        return if (limited.lastOrNull()?.isHighSurrogate() == true) limited.dropLast(1) else limited
-    }
-
-    private data class KnowledgeMatch(
-        val indexed: IndexedLibraryNote,
-        val title: String,
-        val score: Int,
-        val offset: Int?,
-        val exactShortTerm: Boolean = false,
-    )
-
     private fun KnowledgeMatch.originalOffset(): Int? {
         val match = offset ?: return null
         if (indexed.raw.startsWith('\uFEFF')) return match
@@ -865,208 +702,6 @@ class NotesStorage private constructor(
                 if (stream.read() == 0xEF && stream.read() == 0xBB && stream.read() == 0xBF) match + 1 else match
             }
         }.getOrDefault(match)
-    }
-
-    private fun IndexedLibraryNote.knowledgeMatch(words: List<String>): KnowledgeMatch? {
-        val fileName = record.path.substringAfterLast('/').dropLast(3)
-        val title = analysis.title?.takeIf { it.isNotBlank() }
-            ?: analysis.headings.firstOrNull()?.name?.takeIf { it.isNotBlank() }
-            ?: fileName
-        val path = record.path
-        val bodyStart = DocumentAnalyzer.yaml(raw)?.last?.plus(1) ?: if (raw.startsWith('\uFEFF')) 1 else 0
-        var score = 0
-        var firstBodyMatch: Int? = null
-        for (word in words) {
-            val hasCase = word.any { it.isLowerCase() || it.isUpperCase() || it.isTitleCase() }
-            var offset = raw.indexOf(word, bodyStart, ignoreCase = hasCase)
-            while (offset >= 0 && analysis.links.any { it.start < offset + word.length && offset < it.end }) {
-                offset = raw.indexOf(word, offset + word.length, ignoreCase = hasCase)
-            }
-            if (offset >= 0 && (firstBodyMatch == null || offset < firstBodyMatch)) firstBodyMatch = offset
-            score += when {
-                title.equals(word, ignoreCase = true) -> 12
-                fileName.equals(word, ignoreCase = true) -> 10
-                title.contains(word, ignoreCase = true) -> 8
-                analysis.tags.any { it.contains(word, ignoreCase = true) } -> 6
-                path.contains(word, ignoreCase = true) -> 4
-                offset >= 0 -> 2
-                else -> return null
-            }
-        }
-        return KnowledgeMatch(this, title, score, firstBodyMatch)
-    }
-
-    private fun IndexedLibraryNote.questionMatch(question: KnowledgeQuestion): KnowledgeMatch? {
-        val fileName = record.path.substringAfterLast('/').dropLast(3)
-        val title = analysis.title?.takeIf { it.isNotBlank() }
-            ?: analysis.headings.firstOrNull()?.name?.takeIf { it.isNotBlank() } ?: fileName
-        val bodyStart = DocumentAnalyzer.yaml(raw)?.last?.plus(1) ?: if (raw.startsWith('\uFEFF')) 1 else 0
-        val body = question.match(raw, bodyStart) { start, end ->
-            analysis.links.none { it.start < end && start < it.end } &&
-                analysis.headings.none { it.start < end && start < it.end }
-        }
-        // 同样长的连续命中优先按标题、文件名、标签及正文排序。
-        val heading = analysis.headings.mapNotNull { anchor ->
-            question.match(anchor.name)?.let { (it.length * 10 + 5) to anchor.start }
-        }.maxByOrNull { it.first }
-        val score = maxOf(
-            question.match(title)?.let { it.length * 10 + if (it.wholeText) 18 else 8 } ?: 0,
-            question.match(fileName)?.let { it.length * 10 + if (it.wholeText) 16 else 6 } ?: 0,
-            analysis.tags.maxOfOrNull { tag -> question.match(tag)?.let { it.length * 10 + 4 } ?: 0 } ?: 0,
-            heading?.first ?: 0,
-            body?.let { it.length * 10 } ?: 0,
-        )
-        if (score == 0) {
-            // 两三个字只认完整标题或某一级标签，正文和路径中的短词不足以触发推荐。
-            val shortScore = when {
-                question.shortTitle(title) -> 32
-                analysis.tags.any(question::shortTag) -> 26
-                else -> return null
-            }
-            return KnowledgeMatch(this, title, shortScore, null, exactShortTerm = true)
-        }
-        val offset = if (body != null && body.length * 10 + 10 >= score) body.offset else heading?.second
-        return KnowledgeMatch(this, title, score, offset)
-    }
-
-    private data class ExcerptSegment(val start: Int, val end: Int, val code: Boolean)
-
-    private fun CachedAnalysis.isHidden(raw: String, position: Int): Boolean {
-        val ranges = hiddenRanges ?: run {
-            // 仅在缩进或跨行代码存在歧义时解析一次；区间随既有分析缓存按版本失效。
-            val masked = DocumentAnalyzer.masked(raw)
-            val found = mutableListOf<IntRange>()
-            var first = -1
-            var last = -1
-            raw.indices.forEach { index ->
-                if (raw[index] != masked[index]) {
-                    if (first < 0) first = index
-                    last = index
-                } else if (!raw[index].isWhitespace() && first >= 0) {
-                    found += first..last
-                    first = -1
-                }
-            }
-            if (first >= 0) found += first..last
-            found.also { hiddenRanges = it }
-        }
-        var low = 0
-        var high = ranges.lastIndex
-        while (low <= high) {
-            val middle = (low + high) ushr 1
-            val range = ranges[middle]
-            when {
-                position < range.first -> high = middle - 1
-                position > range.last -> low = middle + 1
-                else -> return true
-            }
-        }
-        return false
-    }
-
-    private fun protectExcerptCode(raw: String, bodyStart: Int, start: Int, end: Int, cached: CachedAnalysis): Pair<String, List<String>> {
-        val segments = mutableListOf<ExcerptSegment>()
-        fun overlaps(from: Int, to: Int) = segments.any { it.start < to && from < it.end }
-        val fences = excerptFences.matcher(raw).region(bodyStart, end)
-        var marker: String? = null
-        var contentStart = 0
-        while (fences.find()) {
-            val found = requireNotNull(fences.group(1))
-            val activeMarker = marker
-            if (activeMarker == null) {
-                marker = found
-                val nextLine = raw.indexOf('\n', fences.end())
-                contentStart = if (nextLine < 0 || nextLine >= end) end else nextLine + 1
-                segments += ExcerptSegment(fences.start(), contentStart, false)
-            } else if (found[0] == activeMarker[0] && found.length >= activeMarker.length && fences.group(2).orEmpty().isBlank()) {
-                segments += ExcerptSegment(contentStart, fences.start(), true)
-                segments += ExcerptSegment(fences.start(), fences.end(), false)
-                marker = null
-            }
-        }
-        if (marker != null) segments += ExcerptSegment(contentStart, end, true)
-
-        val lineStart = (raw.lastIndexOf('\n', start - 1) + 1).coerceAtLeast(bodyStart)
-        val indented = excerptIndented.matcher(raw).region(lineStart, end)
-        while (indented.find()) {
-            var firstContent = indented.start()
-            while (firstContent < indented.end() && raw[firstContent].isWhitespace()) firstContent++
-            if (firstContent < indented.end() && !overlaps(indented.start(), indented.end()) && cached.isHidden(raw, firstContent)) {
-                segments += ExcerptSegment(indented.start(), indented.end(), true)
-            }
-        }
-
-        // 行内代码可跨行；从当前段落起点而非摘要起点寻找包围标记。
-        var paragraphStart = lineStart
-        while (paragraphStart > bodyStart) {
-            val previousEnd = paragraphStart - 1
-            val previousStart = (raw.lastIndexOf('\n', previousEnd - 1) + 1).coerceAtLeast(bodyStart)
-            if (raw.substring(previousStart, previousEnd).isBlank()) break
-            paragraphStart = previousStart
-        }
-        val fixedSegments = segments.size
-        val inline = excerptInlineCode.matcher(raw).region(paragraphStart, end)
-        while (inline.find()) {
-            if (overlaps(inline.start(), inline.end())) continue
-            if (raw.substring(inline.start(2), inline.end(2)).contains('\n') && !cached.isHidden(raw, inline.start())) continue
-            segments += ExcerptSegment(inline.start(), inline.start(2), false)
-            segments += ExcerptSegment(inline.start(2), inline.end(2), true)
-            segments += ExcerptSegment(inline.end(2), inline.end(), false)
-        }
-
-        // 摘要窗口可能截断行内代码，或代码内部含更短的反引号串。
-        val backticks = excerptBackticks.matcher(raw).region(paragraphStart, end)
-        var needsFallback = false
-        while (backticks.find()) if (!overlaps(backticks.start(), backticks.end())) { needsFallback = true; break }
-        if (needsFallback) {
-            while (segments.size > fixedSegments) segments.removeAt(segments.lastIndex)
-            backticks.reset().region(paragraphStart, end)
-            var opening = -1
-            var openingEnd = -1
-            while (backticks.find()) {
-                if (overlaps(backticks.start(), backticks.end()) || !cached.isHidden(raw, backticks.start())) continue
-                if (opening < 0) {
-                    opening = backticks.start()
-                    openingEnd = backticks.end()
-                } else if (backticks.end() - backticks.start() == openingEnd - opening) {
-                    segments += ExcerptSegment(opening, openingEnd, false)
-                    segments += ExcerptSegment(openingEnd, backticks.start(), true)
-                    segments += ExcerptSegment(backticks.start(), backticks.end(), false)
-                    opening = -1
-                }
-            }
-            if (opening >= 0) {
-                segments += ExcerptSegment(opening, openingEnd, false)
-                segments += ExcerptSegment(openingEnd, end, true)
-            }
-        }
-
-        val codeParts = mutableListOf<String>()
-        val result = StringBuilder()
-        var position = start
-        segments.sortedBy { it.start }.forEach { segment ->
-            val from = segment.start.coerceAtLeast(start)
-            val to = segment.end.coerceAtMost(end)
-            if (from >= to) return@forEach
-            if (position < from) result.append(raw, position, from)
-            if (segment.code) {
-                val index = codeParts.size
-                codeParts += raw.substring(from, to)
-                result.append('\uE000').append(index).append('\uE001')
-            }
-            position = to
-        }
-        if (position < end) result.append(raw, position, end)
-        return result.toString() to codeParts
-    }
-
-    private fun thumbnail(raw: String, analysis: com.elio.lifearchive.core.document.DocumentAnalysis): ThumbnailReference? {
-        val yaml = DocumentAnalyzer.yaml(raw)
-        return analysis.links.firstOrNull { link ->
-            val path = DocumentAnalyzer.decode(link.target.substringBefore('#'))
-            link.embed && (yaml == null || link.start !in yaml) &&
-                !path.startsWith("//") && !path.startsWith("\\\\") && !linkScheme.containsMatchIn(path) && imageExtension.containsMatchIn(path)
-        }?.let { ThumbnailReference(it.target, it.syntax) }
     }
 
     private inner class Library : LibraryRepository {
@@ -1091,7 +726,7 @@ class NotesStorage private constructor(
             val records = active()
             val topics = state.notes().topics().map { it.name } + state.notes().folders().map { it.path.substringBefore('/') }.filter(NoteOrganization::validTopic)
             NoteResult.Success(records.map { record ->
-                val note = indexedLibraryNote(record, index.projections().find(record.id)).asLibraryNote()
+                val note = analysisCache.project(record, index.projections().find(record.id)).asLibraryNote()
                 val place = NoteOrganization.placement(record.path)
                 val candidates = place.topic?.let { listOf(it) } ?: note.tags.map { it.substringBefore('/') }.filter { it in topics }.distinct()
                 OrganizationSuggestion(note, candidates, place, if (place.topic != null) "标准目录" else if (candidates.isNotEmpty()) "已有标签与主题名称一致；类型仍需确认" else "无可靠分类依据，请人工选择")
@@ -1191,7 +826,7 @@ class NotesStorage private constructor(
                 if (record.path in mapping || changed != text) {
                     NoteIdentity.read(text); NoteTimes.read(text)
                     ensureNoDraft(record)
-                    indexedLibraryNote(record, index.projections().find(record.id)).asLibraryNote()
+                    analysisCache.project(record, index.projections().find(record.id)).asLibraryNote()
                 } else null
             }
             val folders = state.notes().folders().map { it.path }.filter { it == change.from || it.startsWith(change.from + "/") }
@@ -1241,7 +876,7 @@ class NotesStorage private constructor(
             val yaml = DocumentAnalyzer.yaml(raw)
             val paths = attachmentPaths()
             val images = DocumentAnalyzer.analyze(raw).links.filter { link ->
-                link.embed && (yaml == null || link.start !in yaml) && imageExtension.containsMatchIn(DocumentAnalyzer.decode(link.target.substringBefore('#')))
+                link.embed && (yaml == null || link.start !in yaml) && hasImageExtension(DocumentAnalyzer.decode(link.target.substringBefore('#')))
             }.mapNotNull { link ->
                 val path = resolvePath(record.path, link.target, paths, link.syntax).singleOrNull() ?: return@mapNotNull null
                 CoverImage(LibraryPath(path), path.substringAfterLast('/'))
@@ -1260,15 +895,15 @@ class NotesStorage private constructor(
             }
             val records = state.notes().all().filter { it.deleted == null }
             val projections = index.projections().all().associateBy { it.id }
-            analysisCache.keys.retainAll(records.map { "${it.id}:${it.version}" }.toSet())
+            analysisCache.retain(records)
             val words = query.text.trim().split(Regex("\\s+"))
                 .filter { it.isNotEmpty() }.distinctBy { it.lowercase(Locale.ROOT) }
             val selectedTag = query.tag
             val tags = mutableSetOf<String>()
             val placedTopics = mutableSetOf<String>()
-            val hits = records.mapNotNull { record ->
+            val candidates = records.mapNotNull { record ->
                 coroutineContext.ensureActive()
-                val indexed = indexedLibraryNote(record, projections[record.id])
+                val indexed = analysisCache.project(record, projections[record.id])
                 val placement = NoteOrganization.placement(record.path)
                 val topic = placement.topic ?: NoteOrganization.INBOX
                 tags += indexed.analysis.tags
@@ -1280,20 +915,12 @@ class NotesStorage private constructor(
                 if (question == null) indexed.knowledgeMatch(words)
                 else if (!record.indexPending && projections[record.id]?.version == record.version) indexed.questionMatch(question)
                 else null
-            }.sortedWith(compareByDescending<KnowledgeMatch> { it.score }
-                .thenBy { it.indexed.record.pathKey })
-            val candidates = if (question == null) hits else {
-                val closeMatches = hits.takeWhile { hits.first().score - it.score <= 18 }
-                // 多篇只命中同一短词时，要求更长的命中或标题、文件名佐证。
-                if (closeMatches.count { !it.exactShortTerm } > 5) {
-                    closeMatches.filter { it.exactShortTerm || it.score >= 48 }
-                } else closeMatches
-            }
+            }.rankedCandidates(forQuestion = question != null)
             NoteResult.Success(KnowledgeListing(
                 hits = candidates.take(if (question == null) 50 else 5).map { match ->
                     val note = match.indexed
                     KnowledgeHit(note.record.summary(), match.title,
-                        excerpt(note.raw, note.analysis, emptyList(), note.cached, focus = match.offset), match.originalOffset())
+                        note.excerpt(focus = match.offset), match.originalOffset())
                 },
                 total = candidates.size,
                 topics = (state.notes().topics().map { it.name } + placedTopics.sorted()).distinct(),
@@ -1305,41 +932,27 @@ class NotesStorage private constructor(
         override suspend fun query(query: NotesQuery): NoteResult<LibraryListing> = access {
             val projections = index.projections().all().associateBy { it.id }
             val records = state.notes().all()
-            analysisCache.keys.retainAll(records.map { "${it.id}:${it.version}" }.toSet())
+            analysisCache.retain(records)
             val words = query.text.trim().lowercase(Locale.ROOT).split(Regex("\\s+")).filter { it.isNotEmpty() }
             val all = records.map { record ->
                 coroutineContext.ensureActive()
-                indexedLibraryNote(record, projections[record.id])
+                analysisCache.project(record, projections[record.id])
             }
-            val matches = all.filter { indexed ->
-                val record = indexed.record; val analysis = indexed.analysis; val text = indexed.lowercase
-                (record.deleted != null) == query.trash &&
-                    (query.folder == null || record.path.startsWith(query.folder + "/")) &&
-                    (query.topic == null || (NoteOrganization.placement(record.path).topic ?: NoteOrganization.INBOX) == query.topic) &&
-                    (query.kind == null || NoteOrganization.placement(record.path).kind == query.kind) &&
-                    (query.selectedTags.isEmpty() || query.selectedTags.map { selected -> analysis.tags.any { NoteOrganization.matches(it, selected) } }.let { if (query.tagMatch == TagMatch.ALL) it.all { matched -> matched } else it.any { matched -> matched } }) &&
-                    (query.tag == null || analysis.tags.any { it.equals(query.tag, true) || it.startsWith(query.tag + "/", true) }) &&
-                    (words.isEmpty() || run {
-                        // 列表刷新／排序不拼接全文；搜索时也不再复制大正文构造 haystack。
-                        val metadata = (record.path + "\n" + analysis.title.orEmpty() + "\n" + analysis.aliases.joinToString(" ")).lowercase(Locale.ROOT)
-                        words.all { it in metadata || it in text }
-                    })
-            }.map { it.asLibraryNote(words) }
-            val order = when (query.sort) {
-                NoteSort.MODIFIED_DESC -> compareBy<LibraryNote> { it.contentTimes.updated == null || it.timeUncertain }.thenByDescending { NoteTimes.epoch(it.contentTimes.updated) }
-                NoteSort.MODIFIED_ASC -> compareBy<LibraryNote> { it.contentTimes.updated == null || it.timeUncertain }.thenBy { NoteTimes.epoch(it.contentTimes.updated) }
-                NoteSort.CREATED_DESC -> compareBy<LibraryNote> { it.contentTimes.created == null }.thenByDescending { NoteTimes.epoch(it.contentTimes.created) }
-                NoteSort.CREATED_ASC -> compareBy<LibraryNote> { it.contentTimes.created == null }.thenBy { NoteTimes.epoch(it.contentTimes.created) }
-                NoteSort.NAME -> compareBy { it.summary.path.collisionKey }
-            }
+            val matches = all.filter { it.matches(query, words) }.map { it.asLibraryNote(words) }
             val folders = (state.notes().folders().map { it.path } + records.filter { it.deleted == null }.flatMap { record ->
                 val parts = record.path.split('/').dropLast(1); parts.indices.map { parts.take(it + 1).joinToString("/") }
             }).distinct().sorted()
-            NoteResult.Success(LibraryListing(matches.sortedWith(compareByDescending<LibraryNote> { it.pinned }.then(order).thenBy { it.summary.path.collisionKey }), folders, all.flatMap { it.analysis.tags }.distinct().sorted(), records.count { it.indexPending }, (state.notes().topics().map { it.name } + records.mapNotNull { NoteOrganization.placement(it.path).topic }).distinct()))
+            NoteResult.Success(LibraryListing(
+                notes = matches.sortedWith(libraryOrder(query.sort)),
+                folders = folders,
+                tags = all.flatMap { it.analysis.tags }.distinct().sorted(),
+                pendingIndex = records.count { it.indexPending },
+                topics = (state.notes().topics().map { it.name } + records.mapNotNull { NoteOrganization.placement(it.path).topic }).distinct(),
+            ))
         }
         override suspend fun metadata(id: NoteId): NoteResult<LibraryNote> = access {
             val record = state.notes().find(id.value) ?: return@access NoteResult.NotFound
-            NoteResult.Success(indexedLibraryNote(record, index.projections().find(id.value)).asLibraryNote())
+            NoteResult.Success(analysisCache.project(record, index.projections().find(id.value)).asLibraryNote())
         }
         override suspend fun createFolder(path: String): NoteResult<Unit> = access {
             if (!LibraryPath.isValid(path)) return@access NoteResult.InvalidPath("非法笔记本名称")
