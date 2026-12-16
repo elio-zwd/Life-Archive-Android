@@ -1,11 +1,6 @@
 package com.elio.jianyu.ui.screens.dialog
 
 import android.widget.Toast
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TextField
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -16,9 +11,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import com.elio.jianyu.ui.lifecycle.sessionCoroutineScope as rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -27,19 +20,10 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.ui.unit.dp
-import com.elio.jianyu.domain.LifeExcerpt
 import com.elio.jianyu.domain.LifeQuestion
 import com.elio.jianyu.domain.LifeReadingReference
 import com.elio.jianyu.domain.LifeSuggestions
 import com.elio.jianyu.domain.OpenLifeNote
-import com.elio.jianyu.domain.SaveLifeNote
-import com.elio.jianyu.domain.withinLifeExcerptBudget
 import com.elio.jianyu.profile.UserAvatarSnapshot
 import com.elio.jianyu.execution.SearchMode
 import com.elio.jianyu.skill.catalog.OfficialSkillCatalog
@@ -48,9 +32,6 @@ import com.elio.jianyu.ui.LocalLifeKnowledge
 import com.elio.jianyu.viewmodel.ConversationSession as RoundtableViewModel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
-
-private data class LifePreview(val question: LifeQuestion, val automatic: Boolean = false, val notice: String? = null)
-private data class LifeReadingPreview(val excerpt: LifeExcerpt?)
 
 /**
  * 见域「对话」页面 Route 桥接层。
@@ -94,23 +75,22 @@ fun DialogRoute(
     var localState by localModel.state
     var lifeNoteDraft by localModel.lifeNoteDraft
     var lifeNoteOptions by localModel.lifeNoteOptions
-    var saveNoteError by remember { mutableStateOf<String?>(null) }
-    var savedLifeNote by remember { mutableStateOf<String?>(null) }
-    var saveNoteBusy by remember { mutableStateOf(false) }
-    var saveOptionsBusy by remember { mutableStateOf(false) }
-    var saveOptionsRetry by remember { mutableStateOf(0) }
+    val overlays = remember { DialogOverlays() }
+    val selection = remember(currentSession?.id, contentEpoch) { DialogLifeSelection() }
+    val savedLifeNote by overlays.savedLifeNote
+    var saveOptionsBusy by overlays.saveOptionsBusy
+    val saveOptionsRetry by overlays.saveOptionsRetry
     var showArchivedSessions by remember { mutableStateOf(false) }
-    var renameTitle by remember { mutableStateOf<String?>(null) }
-    var contextConfirmation by remember { mutableStateOf<DialogContextState?>(null) }
+    var renameTitle by overlays.renameTitle
+    var contextConfirmation by overlays.contextConfirmation
     val lifeKnowledge = LocalLifeKnowledge.current
-    var showLifeKnowledge by remember(currentSession?.id, contentEpoch) { mutableStateOf(false) }
-    var lifeSelection by remember(currentSession?.id, contentEpoch) { mutableStateOf(emptyList<LifeExcerpt>()) }
-    var lifeAutoSearch by remember(currentSession?.id, contentEpoch) { mutableStateOf(false) }
-    var lifeLookup by remember(currentSession?.id, contentEpoch) { mutableStateOf<LifeQuestion?>(null) }
-    var lifeConfirmation by remember(currentSession?.id, contentEpoch) { mutableStateOf<LifePreview?>(null) }
-    var lifeSendBusy by remember(currentSession?.id, contentEpoch) { mutableStateOf(false) }
-    var showReferenceDialog by remember { mutableStateOf(false) }
-    var messageActionId by remember { mutableStateOf<String?>(null) }
+    var showLifeKnowledge by selection.showLifeKnowledge
+    var lifeSelection by selection.lifeSelection
+    var lifeAutoSearch by selection.lifeAutoSearch
+    var lifeLookup by selection.lifeLookup
+    var lifeConfirmation by selection.lifeConfirmation
+    var showReferenceDialog by overlays.showReferenceDialog
+    var messageActionId by overlays.messageActionId
     androidx.compose.runtime.SideEffect {
         DialogDraftMemory.save(contentEpoch, localState.composerState)
         onDetailChanged(localState.activeOverlay != DialogOverlayType.NONE || localState.expandedAnswerIds.isNotEmpty() ||
@@ -498,248 +478,13 @@ fun DialogRoute(
         )
     }
 
-    renameTitle?.let { currentTitle ->
-        AlertDialog(
-            onDismissRequest = { renameTitle = null },
-            title = { Text("重命名会话") },
-            text = {
-                TextField(
-                    value = currentTitle,
-                    onValueChange = { renameTitle = it },
-                    singleLine = true,
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = currentTitle.isNotBlank(),
-                    onClick = {
-                        currentSession?.id?.let { sessionId ->
-                            viewModel.renameSession(sessionId, currentTitle.trim())
-                        }
-                        renameTitle = null
-                    },
-                ) {
-                    Text("保存")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { renameTitle = null }) {
-                    Text("取消")
-                }
-            },
-        )
-    }
-
-    contextConfirmation?.takeUnless { showLifeKnowledge }?.let { state ->
-        DialogContextSelectionDialog(
-            state = state,
-            showSensitiveReminder = appPreferences.confirmSensitiveContext,
-            onDismiss = { contextConfirmation = null },
-            onChange = { candidate ->
-                contextConfirmation = updateDialogContextCandidate(state, candidate)
-            },
-            onOpenLifeKnowledge = if (lifeKnowledge != null) ({ showLifeKnowledge = true }) else null,
-            lifeAutoSearch = lifeAutoSearch,
-            onLifeAutoSearchChange = if (lifeKnowledge != null) ({ enabled -> lifeAutoSearch = enabled }) else null,
-            onConfirm = {
-                val selections = state.confirmedSelections()
-                if (viewModel.confirmConversationContext(selections)) {
-                    contextConfirmation = null
-                    Toast.makeText(context, "已保存下一次请求的参考内容。", Toast.LENGTH_SHORT).show()
-                }
-            },
-        )
-    }
-
-    if (showLifeKnowledge && lifeKnowledge != null) {
-        LifeKnowledgeDialog(lifeKnowledge, selectedCount = lifeConfirmation?.question?.excerpts?.size ?: lifeSelection.size,
-            onSelected = { excerpt ->
-                val preview = lifeConfirmation
-                val next = (preview?.question?.excerpts ?: lifeSelection) + excerpt
-                next.withinLifeExcerptBudget().also { accepted ->
-                    if (accepted) {
-                        lifeSelection += excerpt
-                        if (preview != null) lifeConfirmation = preview.copy(question = preview.question.copy(excerpts = next))
-                    }
-                }
-            }, onDismiss = {
-                showLifeKnowledge = false
-                if (lifeSelection.isNotEmpty()) contextConfirmation = null
-            }, onOpened = {
-            showLifeKnowledge = false
-            contextConfirmation = null
-        })
-    }
-
-    if (lifeLookup != null && lifeReadingReference == null) {
-        AlertDialog(onDismissRequest = { lifeLookup = null }, title = { Text("正在查找 Life 资料") },
-            confirmButton = { TextButton(onClick = { lifeLookup = null }) { Text("返回") } })
-    }
-    if (lifeKnowledge != null && !showLifeKnowledge && lifeReadingReference == null) lifeConfirmation?.let { preview ->
-        val question = preview.question
-        LifeSendConfirmation(question, uiState.activeRoles, lifeSendBusy, notice = preview.notice,
-            onChange = { next ->
-                lifeConfirmation = preview.copy(question = next)
-                lifeSelection = lifeSelection.filter { it in next.excerpts }
-            },
-            onDismiss = { lifeConfirmation = null },
-            onAdd = { showLifeKnowledge = true },
-            onSendNormally = if (preview.automatic) ({
-                if (viewModel.currentSessionId.value == question.sessionId &&
-                    localState.composerState.inputText.trim() == question.question && sendOrdinary(question.question)
-                ) {
-                    lifeSelection = emptyList()
-                    lifeConfirmation = null
-                }
-            }) else null,
-            onConfirm = {
-                if (!lifeSendBusy && uiState.composerState.inputText.trim() == question.question) {
-                    lifeSendBusy = true
-                    scope.launch {
-                        try {
-                            if (viewModel.askLifeQuestion(question, lifeKnowledge)) {
-                                lifeSelection = emptyList()
-                                lifeConfirmation = null
-                                if (localState.composerState.inputText.trim() == question.question) {
-                                    localState = localState.copy(composerState = clearComposerAfterSubmission(localState.composerState))
-                                }
-                            }
-                        } finally {
-                            lifeSendBusy = false
-                        }
-                    }
-                }
-            })
-    }
-
-    if (lifeReadingReference != null) key(lifeReadingReference) {
-        val reference = lifeReadingReference
-        val loaded by produceState<LifeReadingPreview?>(null, lifeKnowledge) {
-            value = LifeReadingPreview(lifeKnowledge?.readReference(reference))
-        }
-        var readingError by remember { mutableStateOf<String?>(null) }
-        val readingExcerpt = loaded?.excerpt
-        AlertDialog(
-            onDismissRequest = { onLifeReadingDismiss(reference, true) },
-            title = { Text("用见域提问") },
-            text = {
-                Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val excerpt = readingExcerpt
-                    when {
-                        loaded == null -> Text("正在复核 Life 片段…")
-                        excerpt == null -> Text("笔记已变化或暂时无法读取，请返回 Life 重新选取。")
-                        else -> {
-                            Text(excerpt.citation.title, style = MaterialTheme.typography.titleSmall)
-                            Text(excerpt.text)
-                        }
-                    }
-                    readingError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                }
-            },
-            dismissButton = { TextButton(onClick = { onLifeReadingDismiss(reference, true) }) { Text("返回 Life") } },
-            confirmButton = {
-                TextButton(enabled = readingExcerpt != null && currentSession != null && !isGenerating, onClick = {
-                    val excerpt = readingExcerpt ?: return@TextButton
-                    val next = lifeSelection + excerpt
-                    when {
-                        lifeSelection.any { it.citation == excerpt.citation } -> onLifeReadingDismiss(reference, false)
-                        !next.withinLifeExcerptBudget() -> readingError = "当前对话的 Life 片段已达本轮上限。"
-                        else -> {
-                            lifeSelection = next
-                            onLifeReadingDismiss(reference, false)
-                        }
-                    }
-                }) { Text("选入本轮") }
-            },
-        )
-    }
-
-    if (lifeKnowledge != null) lifeNoteDraft?.let { draft ->
-        LifeNoteSaveDialog(draft, lifeNoteOptions, saveOptionsBusy, saveNoteBusy, saveNoteError,
-            onEdit = { lifeNoteDraft = it; saveNoteError = null }, onReload = { saveOptionsRetry++ },
-            onDismiss = { lifeNoteDraft = null; lifeNoteOptions = null; saveNoteError = null },
-            onSave = save@{
-                if (saveNoteBusy) return@save
-                val options = lifeNoteOptions ?: return@save
-                saveNoteBusy = true
-                scope.launch {
-                    try {
-                        when (val result = lifeKnowledge.saveNote(draft, options.libraryEpoch)) {
-                            is SaveLifeNote.Saved -> {
-                                lifeNoteDraft = null
-                                lifeNoteOptions = null
-                                savedLifeNote = result.noteId
-                            }
-                            is SaveLifeNote.Failed -> saveNoteError = result.message
-                        }
-                    } finally { saveNoteBusy = false }
-                }
-            },
-        )
-    }
-    if (lifeKnowledge != null) savedLifeNote?.let { noteId ->
-        AlertDialog(onDismissRequest = { savedLifeNote = null }, title = { Text("已保存到 Life") },
-            dismissButton = { TextButton(onClick = { savedLifeNote = null }) { Text("完成") } },
-            confirmButton = { TextButton(onClick = { savedLifeNote = null; lifeKnowledge.openSavedNote(noteId) }) { Text("查看笔记") } })
-    }
-
-    if (showReferenceDialog) {
-        val selected = viewModel.currentActiveConversationContextSelections()
-        AlertDialog(
-            onDismissRequest = { showReferenceDialog = false },
-            title = { Text("本次参考内容") },
-            text = {
-                Text(
-                    if (selected.isEmpty()) "当前没有选择资料、个人背景或 Skill 资料。"
-                    else selected.joinToString("\n\n") { "${it.title}\n${it.content.take(300)}" },
-                )
-            },
-            confirmButton = { TextButton(onClick = { showReferenceDialog = false }) { Text("关闭") } },
-        )
-    }
-
-    messageActionId?.let { messageId ->
-        val item = uiState.messages.firstOrNull { it.id == messageId }
-        val reply = (item as? DialogMessageItem.SkillMessage)?.takeIf { it.canSaveLifeNote && lifeKnowledge != null }
-        val content = when (item) {
-            is DialogMessageItem.UserMessage -> item.text
-            is DialogMessageItem.SkillMessage -> item.text
-            null -> null
-        }
-        AlertDialog(
-            onDismissRequest = { messageActionId = null },
-            title = { Text("消息操作") },
-            text = reply?.let { answer -> {
-                TextButton(onClick = {
-                    lifeNoteDraft = answer.lifeNoteDraft(contentEpoch)
-                    lifeNoteOptions = null
-                    saveNoteError = null
-                    messageActionId = null
-                }) { Text("保存为 Life 笔记") }
-            } },
-            confirmButton = {
-                TextButton(onClick = {
-                    if (content != null) clipboard.setText(AnnotatedString(content))
-                    messageActionId = null
-                }) { Text("复制") }
-            },
-            dismissButton = if (messageId.toLongOrNull()?.let { it > 0 } == true) ({
-                TextButton(onClick = {
-                    scope.launch {
-                        val result = viewModel.saveMessageAsArtifact(messageId.toLongOrNull() ?: 0L)
-                        Toast.makeText(context, artifactSaveMessage(result), Toast.LENGTH_SHORT).show()
-                    }
-                    messageActionId = null
-                }) { Text("保存为成果") }
-            }) else null,
-        )
-    }
-}
-
-private fun artifactSaveMessage(result: com.elio.jianyu.domain.RepositoryResult<*>) = when (result) {
-    is com.elio.jianyu.domain.RepositoryResult.Success -> if (result.idempotent) "该内容已保存为成果。" else "已保存为正式成果。"
-    is com.elio.jianyu.domain.RepositoryResult.Failure -> "成果保存失败，请稍后重试。"
+    SessionRenameDialog(overlays, currentSession, viewModel)
+    DialogLifePrompts(
+        selection, overlays, viewModel, localModel, uiState, lifeKnowledge, lifeReadingReference,
+        onLifeReadingDismiss, currentSession, isGenerating, appPreferences.confirmSensitiveContext,
+        scope, ::sendOrdinary,
+    )
+    DialogMessageActions(overlays, viewModel, localModel, uiState, contentEpoch, lifeKnowledge, scope)
 }
 
 private fun materialAttachMessage(result: com.elio.jianyu.domain.RepositoryResult<*>) = when (result) {
