@@ -439,8 +439,13 @@ class BusinessHostUiTest {
         }
         compose.onNodeWithTag("pet-tab-1").performClick()
         compose.waitUntil(10_000) { compose.onAllNodesWithText("忙的时候，希望先听我说完。").fetchSemanticsNodes().isNotEmpty() }
+        val app = ViewModelProvider(compose.activity)[AppViewModel::class.java]
         for (theme in com.elio.lifearchive.core.preferences.DocumentTheme.entries) {
             compose.runOnIdle { runBlocking { compose.activity.preferences.setDocumentTheme(theme) } }
+            // DataStore 完成写入时，宿主可能尚未收到新值。先等主题到达，再检查实际渲染颜色。
+            compose.waitUntil(10_000) {
+                compose.runOnIdle { app.state.value.preferences.documentTheme == theme }
+            }
             compose.waitForIdle()
             compose.onNodeWithText("共同记忆").assertIsDisplayed()
             compose.onNodeWithTag("pet-memory-portrait").assertIsDisplayed()
