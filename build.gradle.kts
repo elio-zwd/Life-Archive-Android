@@ -64,6 +64,8 @@ tasks.register("checkArchitecture") {
         }.map { it.toString() }
     }
     val sources = pureModules.map { it.fileTree("src").matching { include("**/*.kt") } }
+    val productionSources = modules.map { it.fileTree("src/main").matching { include("**/*.kt") } }
+    val projectRoot = rootDir
     doLast {
         check(androidModules.isEmpty()) { "纯 Kotlin 模块应用了 Android 插件：$androidModules" }
         forbidden.forEach { (path, deps) -> check(deps.isEmpty()) { "$path 依赖了平台库 $deps" } }
@@ -89,6 +91,18 @@ tasks.register("checkArchitecture") {
             graph[node].orEmpty().forEach { visit(it, stack + node) }
         }
         graph.keys.forEach { visit(it, emptySet()) }
+
+        // 行数用于提示复核职责，不因单一职责的长文件阻断构建。
+        val sizes = productionSources.flatMap { tree ->
+            tree.map { file -> file.relativeTo(projectRoot).invariantSeparatorsPath to file.useLines { it.count() } }
+        }
+        val overTarget = sizes.filter { it.second > 500 }.sortedByDescending { it.second }
+        val reviewCount = overTarget.count { it.second > 600 }
+        logger.lifecycle("Kotlin 生产文件共 ${sizes.size} 个，501～600 行 ${overTarget.size - reviewCount} 个，超过 600 行 $reviewCount 个")
+        overTarget.forEach { (path, lines) ->
+            if (lines > 600) logger.warn("请复核文件职责  $lines 行  $path")
+            else logger.info("超过建议长度  $lines 行  $path")
+        }
     }
 }
 
