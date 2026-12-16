@@ -7,13 +7,10 @@ import com.elio.lifearchive.domain.ai.*
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
-import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.*
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.*
 import okhttp3.*
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.RequestBody.Companion.toRequestBody
 
 /** 进程内唯一实例，不依赖见域数据库、页面或诊断生命周期。 */
 class SharedAiRuntime internal constructor(
@@ -47,9 +44,7 @@ class SharedAiRuntime internal constructor(
         keys(provider).validateKeys(keyIds) { validate(provider, it) }
     }
     private suspend fun validate(provider: AiProvider, secret: String): ApiKeyValidationResult = try {
-        val request = Request.Builder().url(if (provider == AiProvider.GEMINI)
-            "https://generativelanguage.googleapis.com/v1beta/models" else "https://api.deepseek.com/models")
-            .apply { if (provider == AiProvider.GEMINI) header("x-goog-api-key", secret) else header("Authorization", "Bearer $secret") }.build()
+        val request = createValidationRequest(provider, secret)
         cancellableCall(request) { response ->
             ApiKeyValidationResult(when (response.code) {
                 in 200..299 -> ApiKeyValidationState.AVAILABLE
@@ -77,35 +72,10 @@ class SharedAiRuntime internal constructor(
                 cancellableCall(http) { response ->
                     if (!response.isSuccessful) throw ProviderHttpException(response.code, response.header("Retry-After"))
                     val source = response.body?.source() ?: throw SerializationException("缺少响应")
-                    val text = StringBuilder()
-                    var complete = false
-                    var completionReason: String? = null
-                    while (!source.exhausted()) {
-                        currentCoroutineContext().ensureActive()
-                        val line = source.readUtf8Line() ?: break
-                        if (!line.startsWith("data:")) continue
-                        val payload = line.removePrefix("data:").trim()
-                        if (payload == "[DONE]") { complete = completionReason == "stop"; break }
-                        if (payload.isEmpty()) continue
-                        val event = Json.parseToJsonElement(payload).jsonObject
-                        if (event["error"] != null) throw SerializationException("流式服务错误")
-                        if (model.provider == AiProvider.DEEPSEEK) {
-                            event["choices"]?.jsonArray?.firstOrNull()?.jsonObject?.get("finish_reason")?.jsonPrimitive?.contentOrNull?.let {
-                                completionReason = it
-                            }
-                        }
-                        val delta = textDelta(model.provider, event)
-                        if (delta.isNotEmpty()) {
-                            text.append(delta)
-                            if (text.length > 64_000) throw SerializationException("回答超过限制")
-                            emitted = true
-                            send(AiEvent.Text(text.toString()))
-                        }
-                        if (model.provider == AiProvider.GEMINI && event["candidates"]?.jsonArray?.firstOrNull()
-                                ?.jsonObject?.get("finishReason")?.jsonPrimitive?.contentOrNull == "STOP") { complete = true; break }
+                    readProviderText(source, model.provider) { text ->
+                        emitted = true
+                        send(AiEvent.Text(text))
                     }
-                    if (!complete || text.isBlank()) throw SerializationException("回答未完成")
-                    text.toString()
                 }
             }
             send(AiEvent.Complete(output))
@@ -142,45 +112,4 @@ private fun ApiCallFailure.toPublicFailure(): AiFailure = when (this) {
     is ApiCallFailure.Network -> AiFailure.NETWORK
     is ApiCallFailure.Serialization -> AiFailure.INVALID_RESPONSE
     else -> AiFailure.SERVICE
-}
-
-internal fun textDelta(provider: AiProvider, event: JsonObject): String = when (provider) {
-    AiProvider.GEMINI -> event["candidates"]?.jsonArray?.firstOrNull()?.jsonObject?.get("content")
-        ?.jsonObject?.get("parts")?.jsonArray?.filter { it.jsonObject["thought"]?.jsonPrimitive?.booleanOrNull != true }
-        ?.joinToString("") { it.jsonObject["text"]?.jsonPrimitive?.contentOrNull.orEmpty() }.orEmpty()
-    AiProvider.DEEPSEEK -> event["choices"]?.jsonArray?.firstOrNull()?.jsonObject?.get("delta")
-        ?.jsonObject?.get("content")?.jsonPrimitive?.contentOrNull.orEmpty()
-}
-
-internal fun createTextRequest(request: AiRequest, model: AiModel, secret: String): Request {
-    val body = buildJsonObject {
-        if (model.provider == AiProvider.GEMINI) {
-            putJsonObject("systemInstruction") { putJsonArray("parts") { add(buildJsonObject { put("text", request.instruction) }) } }
-            putJsonArray("contents") { request.messages.forEach { message -> add(buildJsonObject {
-                put("role", if (message.role == AiRole.USER) "user" else "model")
-                putJsonArray("parts") { add(buildJsonObject { put("text", message.text) }) }
-            }) } }
-            putJsonObject("generationConfig") {
-                put("maxOutputTokens", 2048)
-                if (model == AiModel.GEMINI_4_HYDROGEN) {
-                    // Hydrogen 默认使用高思考档。短答复的令牌预算也包含思考令牌。
-                    putJsonObject("thinkingConfig") { put("thinkingLevel", "LOW") }
-                }
-            }
-        } else {
-            put("model", model.modelId); put("stream", true); put("max_tokens", 2048)
-            putJsonObject("thinking") { put("type", "disabled") }
-            putJsonArray("messages") {
-                add(buildJsonObject { put("role", "system"); put("content", request.instruction) })
-                request.messages.forEach { message -> add(buildJsonObject {
-                    put("role", if (message.role == AiRole.USER) "user" else "assistant"); put("content", message.text)
-                }) }
-            }
-        }
-    }
-    return Request.Builder().url(if (model.provider == AiProvider.GEMINI)
-        "https://generativelanguage.googleapis.com/v1beta/models/${model.modelId}:streamGenerateContent?alt=sse"
-        else "https://api.deepseek.com/chat/completions")
-        .apply { if (model.provider == AiProvider.GEMINI) header("x-goog-api-key", secret) else header("Authorization", "Bearer $secret") }
-        .post(body.toString().toRequestBody("application/json".toMediaType())).build()
 }
