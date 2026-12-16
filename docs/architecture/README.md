@@ -1,5 +1,7 @@
 # 架构入口与实施边界
 
+维护现有代码时先看[功能扩展与回归导航](feature-development.md)。当前宿主包含 Life、见域、宠物三个业务域，已接入 Life 片段检索、逐轮确认、阅读跳转和对话存笔记。模块清单与依赖检查以根工程为准。下方带日期的段落记录各阶段当时的边界。
+
 2026-11-09 四期分类整理沿用十二个模块：笔记域提供分类预览／条件提交和内容编辑入口，data:notes 复用 StorageGate、链接维护与恢复。目录表示主归属，YAML 表示 ID、标签和真实内容时间；内部收录／活动时间保持独立。状态库显式 v3→v4，notes 快照 format=4 兼容 1／2／3，新增时间待确认状态和主题顺序随 notes 备份。正文同步仍原样传输，不生成内容时间。见[分类交接](../engineering/note-organization-handoff.md)。
 
 2026-11-09 二期架构确认：沿用 Life 唯一宿主，默认进入 Life，以可拖动悬浮按钮切换 Life／见域，保留各自底栏、状态与外观。见域按需初始化，按 domain／data／feature 整理业务边界，共用渲染不依赖笔记库；见域侧本期不访问 Life 文档。两域备份独立，统一备份与知识库、新增资料联动留[第五期](../plans/phase-5-knowledge-base.md)。当前新增 `core:markdown` 并由 Life 使用，共十三个实际模块；见域生产模块和悬浮切换尚未接入。源码事实见[整合基线](../engineering/phase-2-integration-baseline.md)，当前实现见[共用宿主阶段记录](../engineering/phase-2-shared-markdown-handoff.md)，完整范围见[二期计划](../plans/phase-2-ai-and-shared-capabilities.md)。
