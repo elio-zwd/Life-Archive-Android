@@ -17,8 +17,6 @@ import com.elio.jianyu.collaboration.IssueCollaborationCoordinator
 import com.elio.jianyu.collaboration.IssueCollaborationSnapshot
 import com.elio.jianyu.collaboration.StandardFollowUpRequest
 import com.elio.jianyu.domain.CrossDiscussionStatus
-import com.elio.jianyu.domain.ExecutionRunEntity
-import com.elio.jianyu.domain.ExecutionRunKind
 import com.elio.jianyu.domain.Message
 import com.elio.jianyu.domain.IssueThinkingPolicy
 import com.elio.jianyu.domain.PreparedExecutionContext
@@ -29,8 +27,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.serialization.decodeFromString
-import kotlinx.serialization.json.Json
 
 /** 协作草稿只保存在 SavedStateHandle；已确认事实始终以 Room 为准。 */
 class IssueCollaborationViewModel internal constructor(
@@ -347,12 +343,12 @@ class IssueCollaborationViewModel internal constructor(
             } catch (error: CollaborationRepositoryException) {
                 _state.value = current.copy(
                     operationInProgress = false,
-                    errorMessage = repositoryMessage(error),
+                    errorMessage = collaborationRepositoryMessage(error),
                 )
             } catch (error: CollaborationStateException) {
                 _state.value = current.copy(
                     operationInProgress = false,
-                    errorMessage = stateMessage(error.code),
+                    errorMessage = collaborationStateMessage(error.code),
                 )
             } catch (_: IllegalArgumentException) {
                 _state.value = current.copy(
@@ -381,7 +377,7 @@ class IssueCollaborationViewModel internal constructor(
             throw error
         } catch (error: CollaborationRepositoryException) {
             _state.value = IssueCollaborationUiState.Failure(
-                message = repositoryMessage(error),
+                message = collaborationRepositoryMessage(error),
                 storageFailure = true,
             )
         } catch (_: IllegalStateException) {
@@ -391,111 +387,14 @@ class IssueCollaborationViewModel internal constructor(
         }
     }
 
-    private fun mapContent(recovered: IssueCollaborationSnapshot): IssueCollaborationUiState.Content {
-        val stableStageId = stageId ?: error("stage_missing")
-        val selectedSkills = savedStateHandle.get<ArrayList<String>>(KEY_SKILL_IDS).orEmpty().toSet()
-        val selectedMessages = savedStateHandle.get<ArrayList<Long>>(KEY_MESSAGE_IDS).orEmpty().toSet()
-        val messagesById = recovered.issue.core.messages.associateBy(Message::id)
-        val allRuns = recovered.issue.core.runs.filter { it.stageId == stableStageId }
-        val runsById = allRuns.associateBy(ExecutionRunEntity::id)
-        val participantsByRun = recovered.issue.core.participants.groupBy { it.runId }
-        val messagesByRun = recovered.issue.core.messages
-            .filter { it.executionRunId != null }
-            .groupBy { it.executionRunId }
-
-        val latestDirectedRuns = allRuns
-            .filter { it.runKind == ExecutionRunKind.DIRECTED_RESPONSE }
-            .groupBy { rootRunId(it, runsById) }
-            .values
-            .mapNotNull { runs -> runs.maxWithOrNull(compareBy({ it.createdAt }, { it.id })) }
-            .sortedWith(compareByDescending<ExecutionRunEntity> { it.createdAt }.thenByDescending { it.id })
-        val directedRuns = latestDirectedRuns.mapNotNull { run ->
-            val participant = participantsByRun[run.id]?.singleOrNull() ?: return@mapNotNull null
-            val question = run.triggerMessageId?.let(messagesById::get)?.text.orEmpty()
-            DirectedResponseRunUi(
-                runId = run.id,
-                skillId = participant.sourceId,
-                displayName = participant.displayName,
-                question = question,
-                status = run.status,
-                hasIncompleteOutput = messagesByRun[run.id].orEmpty().any { message ->
-                    message.text.isNotBlank() && message.isPending.not()
-                },
-            )
-        }
-
-        val runsByDiscussion = allRuns
-            .filter { it.discussionId != null }
-            .groupBy { it.discussionId }
-        val sessions = recovered.collaboration.discussions.map { session ->
-            val runs = runsByDiscussion[session.id].orEmpty()
-            val latestResponse = runs
-                .filter { it.runKind == ExecutionRunKind.CROSS_DISCUSSION_RESPONSE }
-                .maxWithOrNull(compareBy({ it.createdAt }, { it.id }))
-            val latestSynthesis = runs
-                .filter { it.runKind == ExecutionRunKind.CROSS_DISCUSSION_SYNTHESIS }
-                .maxWithOrNull(compareBy({ it.createdAt }, { it.id }))
-            CrossDiscussionSessionUi(
-                sessionId = session.id,
-                status = session.status,
-                focus = messagesById[session.triggerMessageId]?.text.orEmpty(),
-                responseRunId = latestResponse?.id ?: session.responseRunId,
-                synthesisRunId = latestSynthesis?.id ?: session.synthesisRunId,
-                integratorSkillId = session.integratorSkillId,
-                successfulSkillIds = decodeIds(session.successfulParticipantIdsJson),
-                failedSkillIds = decodeIds(session.failedParticipantIdsJson),
-            )
-        }.sortedByDescending { mapped ->
-            recovered.collaboration.discussions.first { it.id == mapped.sessionId }.updatedAt
-        }
-        return IssueCollaborationUiState.Content(
-            issueId = recovered.issue.core.issue.id,
-            stageId = stableStageId,
-            isCurrentStage = recovered.issue.core.currentStage?.id == stableStageId,
-            input = savedStateHandle.get<String>(KEY_INPUT).orEmpty(),
-            roster = recovered.roster?.participants.orEmpty().map { participant ->
-                CollaborationParticipantUi(
-                    skillId = participant.sourceId,
-                    displayName = participant.displayName,
-                    avatar = participant.avatar,
-                    responsibility = participant.defaultResponsibility,
-                    position = participant.position,
-                    selected = participant.sourceId in selectedSkills,
-                )
-            },
-            messages = recovered.issue.core.messages
-                .asSequence()
-                .filter { it.stageId == stableStageId && !it.isPending && it.text.isNotBlank() }
-                .sortedWith(compareByDescending<Message> { it.timestamp }.thenByDescending { it.id })
-                .map { message ->
-                    CollaborationMessageUi(
-                        messageId = message.id,
-                        senderName = message.senderName,
-                        preview = message.text.replace('\n', ' ').take(MESSAGE_PREVIEW_LENGTH),
-                        selected = message.id in selectedMessages,
-                    )
-                }
-                .toList(),
-            dialogMode = savedStateHandle.get<String>(KEY_DIALOG)?.let { stored ->
-                CollaborationDialogMode.entries.firstOrNull { it.name == stored }
-            },
-            directedRuns = directedRuns,
-            sessions = sessions,
-        )
-    }
-
-    private fun rootRunId(
-        run: ExecutionRunEntity,
-        runsById: Map<String, ExecutionRunEntity>,
-    ): String {
-        var current = run
-        val visited = mutableSetOf<String>()
-        while (current.retryOfRunId != null) {
-            check(visited.add(current.id)) { "Directed retry chain contains a cycle" }
-            current = runsById[requireNotNull(current.retryOfRunId)] ?: return current.id
-        }
-        return current.id
-    }
+    private fun mapContent(recovered: IssueCollaborationSnapshot) = collaborationContent(
+        recovered = recovered,
+        stableStageId = stageId ?: error("stage_missing"),
+        selectedSkills = savedStateHandle.get<ArrayList<String>>(KEY_SKILL_IDS).orEmpty().toSet(),
+        selectedMessages = savedStateHandle.get<ArrayList<Long>>(KEY_MESSAGE_IDS).orEmpty().toSet(),
+        input = savedStateHandle.get<String>(KEY_INPUT).orEmpty(),
+        dialog = savedStateHandle.get<String>(KEY_DIALOG),
+    )
 
     private fun contextSelection(
         current: IssueCollaborationUiState.Content,
@@ -562,36 +461,6 @@ class IssueCollaborationViewModel internal constructor(
 
     private fun newOperationId(): String = UUID.randomUUID().toString()
 
-    private fun repositoryMessage(error: CollaborationRepositoryException): String =
-        when (error.error) {
-            is com.elio.jianyu.domain.RepositoryError.StorageFailure ->
-                "本地存储暂时不可用，请刷新后重试。"
-            is com.elio.jianyu.domain.RepositoryError.IdempotencyConflict ->
-                "相同确认操作已用于不同内容，请返回后重新确认。"
-            is com.elio.jianyu.domain.RepositoryError.NotFound ->
-                "议题、阶段、消息或协作运行不存在。"
-            is com.elio.jianyu.domain.RepositoryError.InvalidState ->
-                "协作状态已变化，请刷新后重试。"
-            else -> "协作操作未通过数据约束，请检查选择。"
-        }
-
-    private fun stateMessage(code: String): String = when (code) {
-        "no_roster" -> "当前阶段尚无正式 Skill 阵容。"
-        "historical_stage_read_only" -> "历史阶段保持只读，请返回当前阶段继续追问。"
-        "standard_replay_conflict" -> "这条自由追问的恢复数据不一致，请修改输入后重新发送。"
-        "standard_replay_context_unavailable" -> "原追问使用的上下文已不可用，未自动降级执行。"
-        "skill_not_executable" -> "所选 Skill 当前不可执行。"
-        "integrator_not_executable",
-        "integrator_not_eligible_for_synthesis" -> "会议行动助手当前不具备透明整合资格。"
-        "context_too_large" -> "本次上下文超过 24,000 字符，请缩短后重试。"
-        "partial_synthesis_confirmation_required" -> "需要明确确认仅整合当前成功内容。"
-        else -> "协作配置或状态已变化，请重新确认。"
-    }
-
-    private fun decodeIds(value: String): List<String> = runCatching {
-        Json.decodeFromString<List<String>>(value)
-    }.getOrDefault(emptyList())
-
     companion object {
         private const val KEY_INPUT = "issue_collaboration_input"
         private const val KEY_DIALOG = "issue_collaboration_dialog"
@@ -600,7 +469,6 @@ class IssueCollaborationViewModel internal constructor(
         private const val KEY_OPERATION_ROUND_INDEX = "issue_collaboration_operation_round_index"
         private const val KEY_SKILL_IDS = "issue_collaboration_skill_ids"
         private const val KEY_MESSAGE_IDS = "issue_collaboration_message_ids"
-        private const val MESSAGE_PREVIEW_LENGTH = 120
 
         fun factory(coordinator: IssueCollaborationCoordinator?): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {

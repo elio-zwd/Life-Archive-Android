@@ -7,22 +7,12 @@ import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
-import com.elio.jianyu.collaboration.CurrentStageRosterPolicy
-import com.elio.jianyu.collaboration.CurrentStageRosterSource
 import com.elio.jianyu.domain.AdvanceIssueCommand
-import com.elio.jianyu.domain.ConfirmedArtifactEntity
-import com.elio.jianyu.domain.CrossDiscussionStatus
-import com.elio.jianyu.domain.ExecutionRunStatus
 import com.elio.jianyu.domain.JianyuRepository
-import com.elio.jianyu.domain.MaterialFilter
 import com.elio.jianyu.domain.RepositoryError
 import com.elio.jianyu.domain.RepositoryResult
 import com.elio.jianyu.domain.StageAdvancementMeasure
-import com.elio.jianyu.domain.StageAdvancementSkillPlan
-import com.elio.jianyu.domain.StageAdvancementSnapshot
 import com.elio.jianyu.domain.advanceIssue
-import com.elio.jianyu.domain.getStageCollaboration
-import com.elio.jianyu.domain.listStageAdvancements
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -34,7 +24,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 class AdvanceIssueViewModel internal constructor(
-    private val savedStateHandle: SavedStateHandle,
+    savedStateHandle: SavedStateHandle,
     private val repository: JianyuRepository,
     private val idProvider: () -> String = { UUID.randomUUID().toString() },
     private val clock: () -> Long = System::currentTimeMillis,
@@ -51,6 +41,8 @@ class AdvanceIssueViewModel internal constructor(
     private var loadedIssueId: String? = null
     private var viewedStageId: String? = null
     private var candidates: AdvanceIssueCandidates? = null
+    private val loader = AdvanceIssueCandidateLoader(repository)
+    private val drafts = AdvanceIssueDraftStore(savedStateHandle)
 
     fun load(issueId: String?, stageId: String?) {
         if (issueId.isNullOrBlank()) {
@@ -60,7 +52,7 @@ class AdvanceIssueViewModel internal constructor(
         loadedIssueId = issueId
         viewedStageId = stageId
         viewModelScope.launch {
-            when (val loaded = loadCandidates(issueId, stageId)) {
+            when (val loaded = loader.loadCandidates(issueId, stageId)) {
                 is RepositoryResult.Success -> {
                     candidates = loaded.value
                     _workspace.value = loaded.value
@@ -141,7 +133,7 @@ class AdvanceIssueViewModel internal constructor(
         } else {
             current.draft
         }
-        persist(withDefaultMeasure)
+        drafts.persist(loadedIssueId, withDefaultMeasure)
         _state.value = AdvanceIssueUiState.MeasureStep(current.candidates, withDefaultMeasure)
     }
 
@@ -202,7 +194,7 @@ class AdvanceIssueViewModel internal constructor(
         val confirmed = current.draft.copy(
             confirmedRevision = current.draft.summaryRevision,
         )
-        persist(confirmed)
+        drafts.persist(loadedIssueId, confirmed)
         _state.value = AdvanceIssueUiState.SummaryStep(current.candidates, confirmed)
     }
 
@@ -250,12 +242,12 @@ class AdvanceIssueViewModel internal constructor(
         val current = _state.value as? AdvanceIssueUiState.StoppingCurrentRun ?: return
         val issueId = loadedIssueId ?: return
         viewModelScope.launch {
-            when (val loaded = loadCandidates(issueId, viewedStageId)) {
+            when (val loaded = loader.loadCandidates(issueId, viewedStageId)) {
                 is RepositoryResult.Success -> {
                     candidates = loaded.value
                     _workspace.value = loaded.value
                     val invalidated = current.draft.edited { it }
-                    persist(invalidated)
+                    drafts.persist(loadedIssueId, invalidated)
                     _state.value = AdvanceIssueUiState.SummaryStep(loaded.value, invalidated)
                 }
                 is RepositoryResult.Failure -> {
@@ -290,7 +282,7 @@ class AdvanceIssueViewModel internal constructor(
                 )
             ) {
                 is RepositoryResult.Success -> {
-                    clearPersistedDraft()
+                    drafts.clearPersistedDraft()
                     candidates = null
                     _workspace.value = null
                     _state.value = AdvanceIssueUiState.Idle
@@ -339,7 +331,7 @@ class AdvanceIssueViewModel internal constructor(
             try {
                 when (val result = repository.advanceIssue(command)) {
                     is RepositoryResult.Success -> {
-                        clearPersistedDraft()
+                        drafts.clearPersistedDraft()
                         val stage = result.value.snapshot.stage
                         _state.value = AdvanceIssueUiState.Created(
                             issueId = stage.issueId,
@@ -373,132 +365,8 @@ class AdvanceIssueViewModel internal constructor(
         }
     }
 
-    private suspend fun loadCandidates(
-        issueId: String,
-        stageId: String?,
-    ): RepositoryResult<AdvanceIssueCandidates> {
-        val recovery = when (val result = repository.recoverIssue(issueId)) {
-            is RepositoryResult.Success -> result.value
-            is RepositoryResult.Failure -> return result
-        }
-        val currentStage = recovery.core.currentStage
-            ?: return RepositoryResult.Failure(
-                RepositoryError.InvalidState("load_advance_issue", "missing_current_stage"),
-            )
-        val advancements = when (val result = repository.listStageAdvancements(issueId)) {
-            is RepositoryResult.Success -> result.value
-            is RepositoryResult.Failure -> return result
-        }
-        val currentPlan = advancements
-            .firstOrNull { it.stage.id == currentStage.id }
-            ?.roster
-            .orEmpty()
-        val roster = resolveRoster(
-            currentStageId = currentStage.id,
-            recovery = recovery,
-            currentPlan = currentPlan,
-        )
-        val materials = when (val result = repository.listMaterials(MaterialFilter(issueId = issueId))) {
-            is RepositoryResult.Success -> result.value
-            is RepositoryResult.Failure -> return result
-        }
-        val collaboration = when (val result = repository.getStageCollaboration(currentStage.id)) {
-            is RepositoryResult.Success -> result.value
-            is RepositoryResult.Failure -> return result
-        }
-        val blockingRun = recovery.core.runs.any { run ->
-            run.stageId == currentStage.id && run.status in ACTIVE_RUN_STATUSES
-        }
-        val currentDrafts = recovery.resources.drafts.filter { it.stageId == currentStage.id }
-        val defaultMaterialIds = recovery.resources.materialUsages
-            .asSequence()
-            .filter { it.stageId == currentStage.id }
-            .mapNotNull { it.materialReferenceId }
-            .filter { materialId -> materials.any { it.id == materialId } }
-            .toSet()
-            .ifEmpty { currentPlanMaterials(advancements, currentStage.id) }
-        val defaultArtifactIds = recovery.resources.artifacts
-            .asSequence()
-            .filter { it.issueId == issueId }
-            .map { it.id }
-            .toSet()
-            .ifEmpty { currentPlanArtifacts(advancements, currentStage.id) }
-        val currentAdvancement = advancements.firstOrNull { it.stage.id == currentStage.id }
-        val dependencyFree = currentAdvancement != null &&
-            recovery.core.runs.none { it.stageId == currentStage.id } &&
-            recovery.core.messages.none { it.stageId == currentStage.id } &&
-            recovery.resources.drafts.none { it.stageId == currentStage.id } &&
-            recovery.resources.draftRevisions.none { it.stageId == currentStage.id } &&
-            recovery.resources.artifacts.none { it.stageId == currentStage.id } &&
-            recovery.resources.materialUsages.none { it.stageId == currentStage.id } &&
-            recovery.resources.personalContextUsages.none { it.stageId == currentStage.id } &&
-            recovery.resources.audioAssets.none { it.stageId == currentStage.id } &&
-            collaboration.discussions.isEmpty()
-
-        return RepositoryResult.Success(
-            AdvanceIssueCandidates(
-                issueId = issueId,
-                viewedStageId = stageId,
-                currentStage = currentStage,
-                stages = recovery.core.stages.sortedBy { it.sequenceIndex },
-                roster = roster,
-                materials = materials.sortedWith(compareBy({ it.title }, { it.id })),
-                artifacts = recovery.resources.artifacts.sortedWith(
-                    compareByDescending<ConfirmedArtifactEntity> { it.confirmedAt }
-                        .thenBy { it.id },
-                ),
-                defaultMaterialIds = defaultMaterialIds,
-                defaultArtifactIds = defaultArtifactIds,
-                hasBlockingRun = blockingRun,
-                hasUnfinishedDiscussion = collaboration.discussions.any {
-                    it.status in UNFINISHED_DISCUSSION_STATUSES
-                },
-                currentStageHasDraft = currentDrafts.isNotEmpty(),
-                undoAvailable = currentStage.sequenceIndex > 0 && dependencyFree,
-            ),
-        )
-    }
-
-    private fun resolveRoster(
-        currentStageId: String,
-        recovery: com.elio.jianyu.domain.IssueRecoverySnapshot,
-        currentPlan: List<com.elio.jianyu.domain.StageAdvancementSkillMemberEntity>,
-    ): List<StageAdvancementSkillPlan> {
-        return when (
-            val source = CurrentStageRosterPolicy.resolveSource(
-                stageId = currentStageId,
-                runs = recovery.core.runs,
-                participants = recovery.core.participants,
-                plannedMembers = currentPlan,
-            )
-        ) {
-            is CurrentStageRosterSource.StandardRun -> source.members.map { member ->
-                StageAdvancementSkillPlan(
-                    officialSkillId = member.officialSkillId,
-                    position = member.position,
-                    responsibility = member.responsibility,
-                    sourceRunId = member.sourceRunId,
-                    sourceParticipantSnapshotId = member.sourceParticipantSnapshotId,
-                )
-            }
-            is CurrentStageRosterSource.AdvancementPlan -> source.members.map { member ->
-                StageAdvancementSkillPlan(
-                    officialSkillId = member.officialSkillId,
-                    position = member.position,
-                    responsibility = member.responsibility,
-                    sourceRunId = member.sourceRunId,
-                    sourceParticipantSnapshotId = member.sourceParticipantSnapshotId,
-                    catalogVersionBasis = currentPlan.firstOrNull {
-                        it.officialSkillId == member.officialSkillId
-                    }?.catalogVersionBasis,
-                )
-            }
-            CurrentStageRosterSource.NoRoster -> emptyList()
-        }
-    }
-
     private fun openWithCandidates(candidates: AdvanceIssueCandidates) {
-        val restored = restoreDraft(candidates)
+        val restored = drafts.restoreDraft(candidates)
         val draft = restored ?: AdvanceIssueDraft(
             operationId = idProvider(),
             newStageId = idProvider(),
@@ -506,7 +374,7 @@ class AdvanceIssueViewModel internal constructor(
             selectedArtifactIds = candidates.defaultArtifactIds,
             roster = candidates.roster,
         )
-        persist(draft)
+        drafts.persist(loadedIssueId, draft)
         _state.value = AdvanceIssueUiState.DirectionStep(
             candidates = candidates,
             draft = draft,
@@ -517,7 +385,7 @@ class AdvanceIssueViewModel internal constructor(
     private fun updateDraft(transform: (AdvanceIssueDraft) -> AdvanceIssueDraft) {
         val pair = stateWithDraft() ?: return
         val updated = pair.second.edited(transform)
-        persist(updated)
+        drafts.persist(loadedIssueId, updated)
         _state.value = when (_state.value) {
             is AdvanceIssueUiState.DirectionStep -> {
                 AdvanceIssueUiState.DirectionStep(pair.first, updated)
@@ -548,72 +416,6 @@ class AdvanceIssueViewModel internal constructor(
             else -> null
         }
 
-    private fun persist(draft: AdvanceIssueDraft) {
-        savedStateHandle[KEY_ISSUE_ID] = loadedIssueId
-        savedStateHandle[KEY_OPERATION_ID] = draft.operationId
-        savedStateHandle[KEY_STAGE_ID] = draft.newStageId
-        savedStateHandle[KEY_REALITY] = draft.realitySupport
-        savedStateHandle[KEY_THINKING] = draft.thinkingExpansion
-        savedStateHandle[KEY_MEASURES] = draft.measures.map { it.storageValue }
-        savedStateHandle[KEY_OBJECTIVE] = draft.objective
-        savedStateHandle[KEY_EXPECTED_OUTPUT] = draft.expectedOutput
-        savedStateHandle[KEY_ROSTER] = draft.roster.map { it.officialSkillId }
-        savedStateHandle[KEY_MATERIALS] = draft.selectedMaterialIds.toList()
-        savedStateHandle[KEY_ARTIFACTS] = draft.selectedArtifactIds.toList()
-        savedStateHandle[KEY_SUMMARY_REVISION] = draft.summaryRevision
-    }
-
-    private fun restoreDraft(candidates: AdvanceIssueCandidates): AdvanceIssueDraft? {
-        if (savedStateHandle.get<String>(KEY_ISSUE_ID) != candidates.issueId) return null
-        val operationId = savedStateHandle.get<String>(KEY_OPERATION_ID) ?: return null
-        val stageId = savedStateHandle.get<String>(KEY_STAGE_ID) ?: return null
-        val measures = savedStateHandle.get<List<String>>(KEY_MEASURES)
-            .orEmpty()
-            .mapNotNull { value ->
-                StageAdvancementMeasure.entries.firstOrNull { it.storageValue == value }
-            }
-            .toSet()
-        val restoredRosterIds = savedStateHandle.get<List<String>>(KEY_ROSTER)
-        val restoredRoster = if (restoredRosterIds == null) {
-            candidates.roster
-        } else {
-            candidates.roster
-                .filter { it.officialSkillId in restoredRosterIds }
-                .mapIndexed { index, member -> member.copy(position = index) }
-        }
-        return AdvanceIssueDraft(
-            operationId = operationId,
-            newStageId = stageId,
-            realitySupport = savedStateHandle[KEY_REALITY] ?: false,
-            thinkingExpansion = savedStateHandle[KEY_THINKING] ?: false,
-            measures = measures,
-            objective = savedStateHandle[KEY_OBJECTIVE] ?: "",
-            expectedOutput = savedStateHandle[KEY_EXPECTED_OUTPUT] ?: "行动计划",
-            selectedMaterialIds = savedStateHandle.get<List<String>>(KEY_MATERIALS).orEmpty().toSet(),
-            selectedArtifactIds = savedStateHandle.get<List<String>>(KEY_ARTIFACTS).orEmpty().toSet(),
-            roster = restoredRoster,
-            summaryRevision = savedStateHandle[KEY_SUMMARY_REVISION] ?: 0L,
-            confirmedRevision = null,
-        )
-    }
-
-    private fun clearPersistedDraft() {
-        listOf(
-            KEY_ISSUE_ID,
-            KEY_OPERATION_ID,
-            KEY_STAGE_ID,
-            KEY_REALITY,
-            KEY_THINKING,
-            KEY_MEASURES,
-            KEY_OBJECTIVE,
-            KEY_EXPECTED_OUTPUT,
-            KEY_ROSTER,
-            KEY_MATERIALS,
-            KEY_ARTIFACTS,
-            KEY_SUMMARY_REVISION,
-        ).forEach { key -> savedStateHandle.remove<Any?>(key) }
-    }
-
     private fun clearFlow() {
         candidates = null
         _workspace.value = null
@@ -632,26 +434,6 @@ class AdvanceIssueViewModel internal constructor(
         is RepositoryError.CompatibilityFailure -> "当前版本暂不支持推进议题。"
     }
 
-    private fun currentPlanMaterials(
-        advancements: List<StageAdvancementSnapshot>,
-        stageId: String,
-    ): Set<String> = advancements
-        .firstOrNull { it.stage.id == stageId }
-        ?.materials
-        .orEmpty()
-        .map { it.materialReferenceId }
-        .toSet()
-
-    private fun currentPlanArtifacts(
-        advancements: List<StageAdvancementSnapshot>,
-        stageId: String,
-    ): Set<String> = advancements
-        .firstOrNull { it.stage.id == stageId }
-        ?.artifacts
-        .orEmpty()
-        .map { it.artifactId }
-        .toSet()
-
     companion object {
         private val REALITY_MEASURES = setOf(
             StageAdvancementMeasure.CLARIFY_NEXT_STEP,
@@ -667,29 +449,6 @@ class AdvanceIssueViewModel internal constructor(
             StageAdvancementMeasure.COMPARE_POSITIONS,
             StageAdvancementMeasure.DEEPEN_QUESTION,
         )
-        private val ACTIVE_RUN_STATUSES = setOf(
-            ExecutionRunStatus.NOT_STARTED,
-            ExecutionRunStatus.RUNNING,
-        )
-        private val UNFINISHED_DISCUSSION_STATUSES = setOf(
-            CrossDiscussionStatus.RESPONDING,
-            CrossDiscussionStatus.SYNTHESIZING,
-            CrossDiscussionStatus.AWAITING_SYNTHESIS,
-            CrossDiscussionStatus.PARTIAL_SUCCESS,
-        )
-
-        private const val KEY_ISSUE_ID = "advance_issue.issue_id"
-        private const val KEY_OPERATION_ID = "advance_issue.operation_id"
-        private const val KEY_STAGE_ID = "advance_issue.stage_id"
-        private const val KEY_REALITY = "advance_issue.reality"
-        private const val KEY_THINKING = "advance_issue.thinking"
-        private const val KEY_MEASURES = "advance_issue.measures"
-        private const val KEY_OBJECTIVE = "advance_issue.objective"
-        private const val KEY_EXPECTED_OUTPUT = "advance_issue.expected_output"
-        private const val KEY_ROSTER = "advance_issue.roster"
-        private const val KEY_MATERIALS = "advance_issue.materials"
-        private const val KEY_ARTIFACTS = "advance_issue.artifacts"
-        private const val KEY_SUMMARY_REVISION = "advance_issue.summary_revision"
 
         fun factory(repository: JianyuRepository): ViewModelProvider.Factory = viewModelFactory {
             initializer {
