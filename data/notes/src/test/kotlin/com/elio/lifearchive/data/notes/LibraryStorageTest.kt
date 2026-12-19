@@ -44,7 +44,7 @@ class LibraryStorageTest {
         }
     }
 
-    @Test fun searchExcerptShowsBodyHitAndKeepsOriginalFirstWordOffset() = runBlocking {
+    @Test fun searchExcerptAndOpenOffsetUseTheSameBodyHitWhenFirstWordOnlyMatchesMetadata() = runBlocking {
         open(temp.newFolder()).use { storage ->
             val raw = "---\ntitle: 标题\n---\n# 首标题\n" + "甲".repeat(220) + " **关键命中** " + "乙".repeat(220)
             val note = storage.create("文件名.md", raw)
@@ -55,9 +55,62 @@ class LibraryStorageTest {
             assertFalse(direct.excerpt.contains("首标题"))
             val split = (storage.library.query(NotesQuery(text = "文件名 关键命中")) as NoteResult.Success).value.notes.single()
             assertEquals(note.summary.id, split.summary.id)
-            assertEquals(0, split.matchOffset)
+            assertEquals(raw.indexOf("关键命中"), split.matchOffset)
             assertTrue(split.excerpt.contains("关键命中"))
             assertTrue(split.excerpt.length <= 160)
+        }
+    }
+
+    @Test fun searchOffsetsUseOriginalCoordinatesAcrossCaseExpansionBomAndLineEndings() = runBlocking {
+        open(temp.newFolder()).use { storage ->
+            val raw = "\uFEFF---\r\ntitle: 独立标题\r\naliases: [别名]\r\n---\r\n# 首标题\r\n\r\n" + "🧭İ前文".repeat(80) + " **MixedCase** 后文"
+            val note = storage.create("文件名.md", raw)
+            storage.repository.updateReadingOffset(note.summary.id, 12)
+            for (query in listOf("文件名 MIXEDCASE", "别名 mixedcase", "独立标题 MiXeDcAsE", "İ MixedCase")) {
+                val found = (storage.library.query(NotesQuery(text = query)) as NoteResult.Success).value.notes.single()
+                val word = if (query.startsWith("İ")) "İ" else "MixedCase"
+                assertEquals(query, raw.indexOf(word), found.matchOffset)
+                assertTrue(query, found.excerpt.contains(word, ignoreCase = true))
+            }
+            assertEquals(12, (storage.repository.readReadingOffset(note.summary.id) as NoteResult.Success).value)
+            assertEquals(raw, storage.text(note.summary.id))
+        }
+    }
+
+    @Test fun metadataOnlySearchKeepsResultsAndDefaultBodyExcerptWithoutInventingABodyHit() = runBlocking {
+        open(temp.newFolder()).use { storage ->
+            val raw = "---\ntitle: 独立标题\naliases: [别名]\n---\n# 首标题\n正文内容"
+            val note = storage.create("本子/文件名.md", raw)
+            for (query in listOf("文件名", "独立标题", "别名", "首标题", "文件名 别名")) {
+                val found = (storage.library.query(NotesQuery(text = query)) as NoteResult.Success).value.notes.single()
+                assertEquals(note.summary.id, found.summary.id)
+                assertEquals(query, 0, found.matchOffset)
+                assertEquals("正文内容", found.excerpt)
+            }
+        }
+    }
+
+    @Test fun expandedLowercaseQueryUsesTheSameMatchForFilteringExcerptAndOriginalOffset() = runBlocking {
+        open(temp.newFolder()).use { storage ->
+            val raw = "\uFEFF---\r\ntitle: İ标题\r\n---\r\n# 标题\r\n" + "前文".repeat(120) + " İ 后文"
+            storage.create("文件名.md", raw)
+            for (query in listOf("i\u0307", "İ", "文件名 i\u0307", "文件名 İ")) {
+                val result = (storage.library.query(NotesQuery(text = query)) as NoteResult.Success).value.notes.single()
+                assertEquals(query, raw.lastIndexOf('İ'), result.matchOffset)
+                assertTrue(query, result.excerpt.contains('İ'))
+            }
+        }
+    }
+
+    @Test fun multipleBodyHitsKeepQueryWordPriorityForBothExcerptAndOpenOffset() = runBlocking {
+        open(temp.newFolder()).use { storage ->
+            val raw = "# 标题\n前面词" + "甲".repeat(220) + "后面词" + "乙".repeat(220)
+            storage.create("文件名.md", raw)
+            for ((query, focus) in listOf("前面词 后面词" to "前面词", "后面词 前面词" to "后面词", "文件名 标题 后面词" to "后面词")) {
+                val found = (storage.library.query(NotesQuery(text = query)) as NoteResult.Success).value.notes.single()
+                assertEquals(query, raw.indexOf(focus), found.matchOffset)
+                assertTrue(query, found.excerpt.contains(focus))
+            }
         }
     }
 
@@ -182,8 +235,10 @@ class LibraryStorageTest {
             for (text in listOf("关键词 文件名", "MixedCase 独立标题", "别名 关键词", " 关键词 \n\t文件名 ")) {
                 val result = (storage.library.query(NotesQuery(text = text, folder = "本子", tag = "项目")) as NoteResult.Success).value.notes.single()
                 assertEquals(note.summary.id, result.summary.id)
-                val firstWord = text.trim().split(Regex("\\s+")).first()
-                assertEquals(raw.indexOf(firstWord, ignoreCase = true).coerceAtLeast(0), result.matchOffset)
+                val bodyStart = raw.indexOf("正文")
+                val firstBodyWord = text.trim().split(Regex("\\s+")).first { raw.indexOf(it, bodyStart, ignoreCase = true) >= 0 }
+                assertEquals(raw.indexOf(firstBodyWord, bodyStart, ignoreCase = true), result.matchOffset)
+                assertTrue(result.excerpt.contains(firstBodyWord, ignoreCase = true))
             }
             assertTrue((storage.library.query(NotesQuery(text = "不存在 关键词")) as NoteResult.Success).value.notes.isEmpty())
             assertTrue(storage.library.trash(note.summary.id, note.summary.version) is NoteResult.Success)

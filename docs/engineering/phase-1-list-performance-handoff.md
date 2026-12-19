@@ -46,3 +46,13 @@ Windows 10 x64、PowerShell 7、JDK 17、Android SDK 36。验证命令与范围�
 4. 长文件名和多标签条目保持摘要高度，管理界面仍可读取全部属性标签，正文标签在原文核对。浅／深主题、大字号与返回首页分别核对。
 
 桌面 Robolectric 的访问次数、组合与锚点断言不能换算成手机 FPS。只有目标机实测后才能确认用户报告的掉帧是否完全消除。
+
+## 2026-12-01 搜索摘要与打开位置修复
+
+多词跨字段命中时，旧实现的摘要会找到正文命中词，打开位置却只查首词；例如「文件名 关键命中」的首词只存在于路径时，点击会以 0 覆盖阅读位置。现在摘要和 `LibraryNote.matchOffset` 共用按查询词顺序选择的同一个正文命中，跳过 YAML 及摘要原本略去的首标题。仅命中路径、标题或别名等元数据时仍返回笔记、默认正文摘要和位置 0；不改变筛选、置顶及排序。
+
+过滤与定位沿用同一份 `Locale.ROOT` 小写文本。普通文本直接使用等长位置；只有 `İ` 等小写后长度改变的文本，才在已有分析缓存中按需建立原文 UTF-16 位置映射，不复制常规正文或新增持久缓存。命中位置经过已有 BOM 文件头校正，CRLF、emoji 和未知 YAML 保留原样，摘要净化后的字符不参与定位。
+
+真实入口为 `ArchiveApp` 将查询快照中的 `matchOffset` 传入 `NoteDestination.offset`，`EditorViewModel` 用该位置初始化阅读和源码选择；阅读投影的 `data-source` 仍指向原始文档。`SearchNavigationTest` 已用真实 MainActivity 和存储验证「路径词＋正文词」的摘要、WebView URL 偏移、返回后的阅读历史和原文保留，覆盖 BOM／CRLF／emoji／大小写扩长字符；该用例不执行真实 WebView 的像素滚动验收。
+
+电脑定向回归通过 `LibraryStorageTest` 32 项、`NotesStorageTest.fiveHundredNotesAndOneMiBRemainReadable`、`NotesStorageTest.questionSearchRanksThirtyChineseQuestionsAndRejectsWeakEvidence` 和 `SearchNavigationTest`，合计 35 项，无失败、错误或跳过。既有 500 篇／1 MiB 用例记录 20 次热搜索 p95 为 95 ms，30 题知识检索前五命中 30/30、p95 为 35 ms；均为电脑合成资料，不能换算成目标机性能。规模及数据回归日志为仓库外 `D:/Temp/life-library-search-scale-final-20261201.log`，实际入口日志为 `D:/Temp/life-companion-touch-search-app-final-20261201.log`。本次未连接设备。

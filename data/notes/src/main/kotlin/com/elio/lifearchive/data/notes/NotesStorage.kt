@@ -60,6 +60,7 @@ class NotesStorage private constructor(
         val analysis: com.elio.lifearchive.core.document.DocumentAnalysis,
         val lowercase: String,
         var hiddenRanges: List<IntRange>? = null,
+        var lowercaseOffsets: IntArray? = null,
     )
     private val analysisCache = mutableMapOf<String, CachedAnalysis>()
     private val state = Room.databaseBuilder(context, StateDatabase::class.java, File(root, "state.db").absolutePath)
@@ -792,34 +793,64 @@ class NotesStorage private constructor(
         return IndexedLibraryNote(record, raw, cached)
     }
 
-    private fun IndexedLibraryNote.asLibraryNote(words: List<String> = emptyList()): LibraryNote = LibraryNote(
-        summary = record.summary(),
-        pinned = record.pinned,
-        created = record.created,
-        modified = record.modified,
-        deleted = record.deleted,
-        tags = analysis.tags,
-        title = analysis.title,
-        matchOffset = words.firstOrNull()?.let { lowercase.indexOf(it).coerceAtLeast(0) } ?: 0,
-        propertyTags = analysis.propertyTags,
-        excerpt = excerpt(raw, analysis, words, cached),
-        thumbnail = thumbnail(raw, analysis),
-        cover = record.coverAttachment?.let { NoteCover.Attachment(LibraryPath(it)) }
-            ?: NoteCover.Preset(CoverPreset.entries.firstOrNull { it.key == record.coverPreset } ?: CoverPreset.MOUNTAIN),
-        contentTimes = runCatching { NoteTimes.read(raw) }.getOrDefault(ContentTimes()),
-        timeUncertain = record.timeUncertain || runCatching { NoteTimes.read(raw) }.isFailure,
-    )
+    private fun IndexedLibraryNote.asLibraryNote(words: List<String> = emptyList()): LibraryNote {
+        val bodyStart = excerptBodyStart(raw, analysis, skipFirstHeading = true)
+        // 摘要与打开位置必须选择同一个正文命中；文件名或 YAML 命中的词不能把正文定位覆盖为 0。
+        val hit = words.firstNotNullOfOrNull { word -> cached.matchOffset(raw, word, bodyStart) }
+        return LibraryNote(
+            summary = record.summary(),
+            pinned = record.pinned,
+            created = record.created,
+            modified = record.modified,
+            deleted = record.deleted,
+            tags = analysis.tags,
+            title = analysis.title,
+            matchOffset = hit?.let { originalOffset(it) } ?: 0,
+            propertyTags = analysis.propertyTags,
+            excerpt = excerpt(raw, analysis, cached, focus = hit, bodyStart = bodyStart),
+            thumbnail = thumbnail(raw, analysis),
+            cover = record.coverAttachment?.let { NoteCover.Attachment(LibraryPath(it)) }
+                ?: NoteCover.Preset(CoverPreset.entries.firstOrNull { it.key == record.coverPreset } ?: CoverPreset.MOUNTAIN),
+            contentTimes = runCatching { NoteTimes.read(raw) }.getOrDefault(ContentTimes()),
+            timeUncertain = record.timeUncertain || runCatching { NoteTimes.read(raw) }.isFailure,
+        )
+    }
 
-    private fun excerpt(
+    private fun CachedAnalysis.matchOffset(raw: String, word: String, start: Int): Int? {
+        // 与列表过滤复用同一种大小写语义；常规文本的小写串与原文长度相同，无需映射。
+        if (lowercase.length == raw.length) return lowercase.indexOf(word.lowercase(Locale.ROOT), start).takeIf { it >= 0 }
+        val offsets = lowercaseOffsets ?: IntArray(lowercase.length + 1).also { positions ->
+            var original = 0
+            var folded = 0
+            while (original < raw.length) {
+                val codePoint = raw.codePointAt(original)
+                val originalWidth = Character.charCount(codePoint)
+                val foldedWidth = String(Character.toChars(codePoint)).lowercase(Locale.ROOT).length
+                repeat(foldedWidth) { index -> positions[folded + index] = original + index.coerceAtMost(originalWidth - 1) }
+                folded += foldedWidth
+                original += originalWidth
+            }
+            positions[folded] = raw.length
+            lowercaseOffsets = positions
+        }
+        // İ 等字符会展开成多个 UTF-16 位置；只在这类笔记首次定位时建立缓存映射。
+        var left = 0
+        var right = offsets.lastIndex
+        while (left < right) {
+            val middle = (left + right) ushr 1
+            if (offsets[middle] < start) left = middle + 1 else right = middle
+        }
+        return lowercase.indexOf(word.lowercase(Locale.ROOT), left).takeIf { it >= 0 }?.let { offsets[it] }
+    }
+
+    private fun excerptBodyStart(
         raw: String,
         analysis: com.elio.lifearchive.core.document.DocumentAnalysis,
-        words: List<String>,
-        cached: CachedAnalysis,
-        focus: Int? = null,
-    ): String {
+        skipFirstHeading: Boolean,
+    ): Int {
         var bodyStart = DocumentAnalyzer.yaml(raw)?.last?.plus(1) ?: if (raw.startsWith('\uFEFF')) 1 else 0
         val firstHeading = analysis.headings.firstOrNull()
-        if (focus == null && firstHeading != null && firstHeading.start >= bodyStart && raw.substring(bodyStart, firstHeading.start).isBlank()) {
+        if (skipFirstHeading && firstHeading != null && firstHeading.start >= bodyStart && raw.substring(bodyStart, firstHeading.start).isBlank()) {
             bodyStart = firstHeading.end
         }
         while (bodyStart < raw.length) {
@@ -827,7 +858,17 @@ class NotesStorage private constructor(
             if (raw.substring(bodyStart, lineEnd).isNotBlank()) break
             bodyStart = (lineEnd + 1).coerceAtMost(raw.length)
         }
-        val hit = focus ?: words.firstNotNullOfOrNull { word -> raw.indexOf(word, bodyStart, ignoreCase = true).takeIf { it >= 0 } }
+        return bodyStart
+    }
+
+    private fun excerpt(
+        raw: String,
+        analysis: com.elio.lifearchive.core.document.DocumentAnalysis,
+        cached: CachedAnalysis,
+        focus: Int? = null,
+        bodyStart: Int = excerptBodyStart(raw, analysis, skipFirstHeading = focus == null),
+    ): String {
+        val hit = focus
         var start = if (hit == null) bodyStart else (hit - 60).coerceAtLeast(bodyStart)
         var end = if (hit == null) (bodyStart + 320).coerceAtMost(raw.length) else (hit + 160).coerceAtMost(raw.length)
         // 子串边界不能拆开代理对，否则摘要中会出现损坏的字符。
@@ -857,11 +898,14 @@ class NotesStorage private constructor(
     )
 
     private fun KnowledgeMatch.originalOffset(): Int? {
-        val match = offset ?: return null
-        if (indexed.raw.startsWith('\uFEFF')) return match
+        return offset?.let { indexed.originalOffset(it) }
+    }
+
+    private fun IndexedLibraryNote.originalOffset(match: Int): Int {
+        if (raw.startsWith('\uFEFF')) return match
         // SQLite 绑定文本时可能去掉开头的 BOM，阅读定位以 Markdown 原文的字符位置为准。
         return runCatching {
-            documentFile(indexed.record).inputStream().use { stream ->
+            documentFile(record).inputStream().use { stream ->
                 if (stream.read() == 0xEF && stream.read() == 0xBB && stream.read() == 0xBF) match + 1 else match
             }
         }.getOrDefault(match)
@@ -1293,7 +1337,7 @@ class NotesStorage private constructor(
                 hits = candidates.take(if (question == null) 50 else 5).map { match ->
                     val note = match.indexed
                     KnowledgeHit(note.record.summary(), match.title,
-                        excerpt(note.raw, note.analysis, emptyList(), note.cached, focus = match.offset), match.originalOffset())
+                        excerpt(note.raw, note.analysis, note.cached, focus = match.offset), match.originalOffset())
                 },
                 total = candidates.size,
                 topics = (state.notes().topics().map { it.name } + placedTopics.sorted()).distinct(),
@@ -1306,7 +1350,8 @@ class NotesStorage private constructor(
             val projections = index.projections().all().associateBy { it.id }
             val records = state.notes().all()
             analysisCache.keys.retainAll(records.map { "${it.id}:${it.version}" }.toSet())
-            val words = query.text.trim().lowercase(Locale.ROOT).split(Regex("\\s+")).filter { it.isNotEmpty() }
+            val words = query.text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+            val lowercaseWords = words.map { it.lowercase(Locale.ROOT) }
             val all = records.map { record ->
                 coroutineContext.ensureActive()
                 indexedLibraryNote(record, projections[record.id])
@@ -1322,7 +1367,7 @@ class NotesStorage private constructor(
                     (words.isEmpty() || run {
                         // 列表刷新／排序不拼接全文；搜索时也不再复制大正文构造 haystack。
                         val metadata = (record.path + "\n" + analysis.title.orEmpty() + "\n" + analysis.aliases.joinToString(" ")).lowercase(Locale.ROOT)
-                        words.all { it in metadata || it in text }
+                        lowercaseWords.all { it in metadata || it in text }
                     })
             }.map { it.asLibraryNote(words) }
             val order = when (query.sort) {
