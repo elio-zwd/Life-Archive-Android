@@ -22,16 +22,18 @@ fun CompanionDock(repository: CompanionRepository, expanded: Boolean, onExpand: 
     val state by model.state.collectAsStateWithLifecycle()
     val draft by model.draft.collectAsStateWithLifecycle()
     val error by model.error.collectAsStateWithLifecycle()
-    var touched by remember { mutableStateOf(false) }
-    LaunchedEffect(touched) { if (touched) { kotlinx.coroutines.delay(2500); touched = false } }
+    var touchText by remember { mutableStateOf<String?>(null) }
+    var touchEvent by remember { mutableIntStateOf(0) }
+    LaunchedEffect(touchEvent) { if (touchText != null) { kotlinx.coroutines.delay(3500); touchText = null } }
     val last = state.messages.lastOrNull { it.role == MessageRole.COMPANION }
-    val bubble = if (touched) "嗯，我在。" else if (state.generating) "正在想怎么回应你…" else last?.error ?: last?.text ?: "慢慢来，我在这里。"
+    val bubble = touchText ?: if (state.generating) "正在想怎么回应你…" else last?.error ?: last?.text ?: "慢慢来，我在这里。"
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
         Row(verticalAlignment = Alignment.Bottom) {
             Surface(Modifier.weight(1f), shape = RoundedCornerShape(18.dp), tonalElevation = 2.dp) {
                 Text(bubble.take(if (expanded) 180 else 60), Modifier.padding(10.dp), maxLines = if (expanded) 5 else 3, style = MaterialTheme.typography.bodySmall)
             }
-            CompanionAvatar(state, Modifier.width(if (expanded) 104.dp else 72.dp).height(if (expanded) 144.dp else 154.dp), onTap = { touched = true }, allowParentScroll = true)
+            CompanionAvatar(state, Modifier.width(if (expanded) 104.dp else 72.dp).height(if (expanded) 144.dp else 154.dp), allowParentScroll = true,
+                onInteraction = { touchText = repository.localReaction(it).text; touchEvent++ })
         }
         if (expanded) Surface(shape = RoundedCornerShape(22.dp), tonalElevation = 4.dp, modifier = Modifier.testTag("in-app-companion-dialogue")) {
             Column(Modifier.padding(10.dp).imePadding()) {

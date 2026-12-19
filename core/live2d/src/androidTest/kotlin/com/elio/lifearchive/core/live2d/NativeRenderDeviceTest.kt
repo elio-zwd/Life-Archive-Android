@@ -65,6 +65,26 @@ class NativeRenderDeviceTest {
                     assertTrue("Hiyori 应包含彩色纹理，不能只有黑色剪影：$coloredPixels", coloredPixels > 100)
                 } finally { model.close() }
             }
+            // 原生实际网格的分区只能在有 JNI 的环境验收；八个随包角色都必须有可触摸的头部和身体。
+            Live2DModelCatalog.builtIn.forEach { spec ->
+                val model = NativeCubismModel.create(spec, assets, 128, 256)
+                try {
+                    val manager = CubismOffscreenManagerAndroid.getInstance()
+                    manager.beginFrameProcess()
+                    try { model.draw(1f / 30f) } finally { manager.endFrameProcess() }
+                    val regions = mutableSetOf<String>()
+                    var firstHit: Pair<Float, Float>? = null
+                    for (row in 1 until 40) for (column in 1 until 40) {
+                        val x = column / 20f - 1f; val y = row / 20f - 1f
+                        model.interact(x, y, false)?.let { regions += it; firstHit = firstHit ?: (x to y) }
+                    }
+                    assertTrue("${spec.id} 缺少可触摸的头部：$regions", "HEAD" in regions)
+                    assertTrue("${spec.id} 缺少可触摸的身体：$regions", "BODY" in regions)
+                    val hit = requireNotNull(firstHit)
+                    assertEquals("STROKE", model.interact(hit.first, hit.second, true))
+                    assertNull(model.interact(-2f, 2f, false))
+                } finally { model.close() }
+            }
         } finally {
             CubismOffscreenManagerAndroid.releaseInstance()
             if (CubismFramework.isInitialized()) CubismFramework.dispose()

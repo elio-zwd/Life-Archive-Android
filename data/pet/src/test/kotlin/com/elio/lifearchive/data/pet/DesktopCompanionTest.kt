@@ -38,6 +38,30 @@ class DesktopCompanionTest {
             assertTrue(repo.state.value.messages.isEmpty()); assertTrue(repo.state.value.memories.isEmpty())
         }
     }
+    @Test fun bodyHeadAndStrokeStayLocalAndDoNotRewritePersistentCompanionData() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(context, CompanionDatabase::class.java).allowMainThreadQueries().build()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val gateway = AiGateway { error("部位反馈不得请求 AI") }
+        fun open() = AndroidCompanionRepository({ db }, gateway, scope) {
+            context.assets.open("companion-lines.json").bufferedReader().use { parseCompanionLines(it.readText()) }
+        }
+        try {
+            val repo = open(); repo.initialize()
+            repo.updateProfile("日和", "温和而自然。")
+            repo.saveDraft("这是未发送的内容")
+            repo.remember("喜欢午后散步")
+            repo.updateOverlay { it.copy(greetingMode = GreetingMode.OFF, lastGreetingAt = 1234) }
+            val before = repo.state.value
+            val vocabulary = context.assets.open("companion-lines.json").bufferedReader().use { parseCompanionLines(it.readText()) }
+            listOf(CompanionTrigger.HEAD, CompanionTrigger.BODY, CompanionTrigger.STROKE).forEach { trigger ->
+                val allowed = vocabulary.filter { it.trigger == trigger }.map { it.text }
+                repeat(20) { assertTrue(repo.localReaction(trigger).text in allowed) }
+            }
+            assertEquals(before, repo.state.value)
+            val reopened = open(); reopened.initialize()
+            assertEquals(before, reopened.state.value)
+        } finally { scope.cancel(); db.close() }
+    }
     @Test fun eventGreetingsRespectQuietHoursQuotaAndLongAbsenceWithoutCallingAiInLocalMode() = runBlocking {
         fixture(AiGateway { error("本地问候不应联网") }) { repo ->
             val now = 100_000_000L

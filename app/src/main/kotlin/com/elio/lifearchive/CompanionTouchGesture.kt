@@ -12,11 +12,12 @@ internal class CompanionTouchGesture(
     private val view: View,
     private val feedback: () -> Unit,
     private val stroke: (Float, Float) -> Unit,
-    private val tap: (Float) -> Unit,
+    private val tap: (Float, Float) -> Unit,
     private val drag: (Float, Float) -> Unit,
     private val finishDrag: () -> Unit,
     private val menu: () -> Unit,
     private val interaction: () -> Unit,
+    private val cancelled: () -> Unit = {},
 ) : View.OnTouchListener {
     private enum class Mode { IDLE, PRESS, STROKE, ARMED, DRAG }
     private var mode = Mode.IDLE
@@ -47,12 +48,20 @@ internal class CompanionTouchGesture(
             MotionEvent.ACTION_UP -> {
                 armFromEventTime(event)
                 when (mode) {
-                    Mode.PRESS -> tap(event.y)
-                    Mode.ARMED -> menu()
+                    Mode.PRESS -> {
+                        // 部分系统会合并 MOVE；松手已离开按下点时仍不能误算轻触。
+                        if (hypot(event.rawX - x, event.rawY - y) <= slop) tap(event.x, event.y)
+                        else stroke(event.x, event.y)
+                    }
+                    Mode.ARMED -> {
+                        val dx = event.rawX - x; val dy = event.rawY - y
+                        if (hypot(dx, dy) > slop) { drag(dx, dy); finishDrag() }
+                        else menu()
+                    }
                     Mode.DRAG -> finishDrag()
                     else -> Unit
                 }
-                cancel()
+                reset()
             }
             MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> {
                 if (mode == Mode.DRAG) finishDrag()
@@ -67,5 +76,6 @@ internal class CompanionTouchGesture(
             handler.removeCallbacks(arm); mode = Mode.ARMED; feedback()
         }
     }
-    fun cancel() { handler.removeCallbacks(arm); mode = Mode.IDLE; stroke(Float.NaN, Float.NaN) }
+    fun cancel() { cancelled(); reset() }
+    private fun reset() { handler.removeCallbacks(arm); mode = Mode.IDLE; stroke(Float.NaN, Float.NaN) }
 }

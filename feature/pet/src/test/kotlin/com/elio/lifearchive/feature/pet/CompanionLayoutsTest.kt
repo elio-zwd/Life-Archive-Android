@@ -22,6 +22,34 @@ import org.robolectric.annotation.Config
 class CompanionLayoutsTest {
     @get:Rule val compose = createComposeRule()
 
+    @Test fun touchRegionsUseLocalFeedbackWithoutAddingChatMessagesAndExpire() {
+        var touch: ((CompanionTrigger) -> Unit)? = null
+        val triggers = mutableListOf<CompanionTrigger>()
+        val state = CompanionState(ready = true)
+        compose.setContent {
+            MaterialTheme {
+                CompanionConversation(state, "未发送草稿", {}, {}, {}, {}, {},
+                    avatar = { modifier, onTouch -> touch = onTouch; Box(modifier) },
+                    reaction = { triggers += it; when (it) {
+                        CompanionTrigger.HEAD -> "头发被摸到了。"
+                        CompanionTrigger.STROKE -> "这样轻轻摸就很好。"
+                        else -> "我在听呢。"
+                    } })
+            }
+        }
+        compose.runOnIdle { touch!!(CompanionTrigger.HEAD) }
+        compose.onNodeWithTag("pet-touch-feedback").assertTextEquals("头发被摸到了。")
+        compose.runOnIdle { touch!!(CompanionTrigger.BODY) }
+        compose.onNodeWithTag("pet-touch-feedback").assertTextEquals("我在听呢。")
+        compose.runOnIdle { touch!!(CompanionTrigger.STROKE) }
+        compose.onNodeWithTag("pet-touch-feedback").assertTextEquals("这样轻轻摸就很好。")
+        assertEquals(listOf(CompanionTrigger.HEAD, CompanionTrigger.BODY, CompanionTrigger.STROKE), triggers)
+        assertTrue(state.messages.isEmpty())
+        compose.onNodeWithTag("pet-input").assertTextContains("未发送草稿")
+        compose.mainClock.advanceTimeBy(3600)
+        compose.onNodeWithTag("pet-touch-feedback").assertTextEquals("Hiyori · Live2D")
+    }
+
     @Test fun largeStageOverlapsLowerPanelAndCanBeCollapsed() {
         compose.setContent {
             MaterialTheme { CompanionConversation(CompanionState(), "草稿", {}, {}, {}, {}, {}, avatar = { modifier, _ -> Box(modifier) }) }

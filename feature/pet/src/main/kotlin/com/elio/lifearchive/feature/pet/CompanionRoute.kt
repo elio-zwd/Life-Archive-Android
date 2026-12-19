@@ -96,7 +96,8 @@ fun CompanionRoute(
                         onRemember = { message ->
                             focus.clearFocus(); model.dismissError(); memoryId = null; memorySource = message.id
                             memoryText = message.text.take(2000); memorySubmissionId = java.util.UUID.randomUUID().toString(); memoryEditorOpen = true
-                        }, avatar = { modifier, tap -> CompanionAvatar(state, modifier, tap) })
+                        }, avatar = { modifier, touch -> CompanionAvatar(state, modifier, onInteraction = touch) },
+                        reaction = { repository.localReaction(it).text })
                 }
                 1 -> {
                     CompanionMemories(

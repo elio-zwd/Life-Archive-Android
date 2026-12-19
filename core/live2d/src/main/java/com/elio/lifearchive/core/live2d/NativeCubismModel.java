@@ -7,6 +7,7 @@ import android.opengl.GLES20;
 import android.opengl.GLUtils;
 import com.live2d.sdk.cubism.framework.CubismFramework;
 import com.live2d.sdk.cubism.framework.CubismModelSettingJson;
+import com.live2d.sdk.cubism.framework.id.CubismId;
 import com.live2d.sdk.cubism.framework.effect.CubismEyeBlink;
 import com.live2d.sdk.cubism.framework.math.CubismMatrix44;
 import com.live2d.sdk.cubism.framework.model.CubismUserModel;
@@ -34,6 +35,7 @@ final class NativeCubismModel extends CubismUserModel {
 
     private final List<CubismMotion> idle = new ArrayList<>();
     private final List<CubismMotion> tapMotions = new ArrayList<>();
+    private final List<CubismMotion> headMotions = new ArrayList<>();
     private final List<CubismMotion> locomotionMotions = new ArrayList<>();
     private final List<Integer> textures = new ArrayList<>();
     private float compactScale = 0.74f;
@@ -42,17 +44,22 @@ final class NativeCubismModel extends CubismUserModel {
     private String mood = "CALM";
     private int nextIdle;
     private int nextTap;
+    private int nextHead;
     private int nextLocomotion;
     private int width;
     private int height;
     private String reaction = "";
     private float reactionUntil;
     private float lastBodyTap = -10f;
+    private float lastHeadTap = -10f;
     private boolean compactFraming;
     private boolean fullWidthStage;
     private float stageX = 0.85f;
     private boolean facingRight = true;
     private boolean autoWalkEnabled;
+    private final List<CubismId> headAreas = new ArrayList<>();
+    private final List<CubismId> otherAreas = new ArrayList<>();
+    private CubismMatrix44 drawnMatrix;
 
     static NativeCubismModel create(AssetManager assets, int width, int height) throws IOException {
         return create(Live2DModelCatalog.INSTANCE.resolve(null), assets, width, height);
@@ -127,6 +134,11 @@ final class NativeCubismModel extends CubismUserModel {
         CubismModelSettingJson setting = new CubismModelSettingJson(reader.read(spec.getSource().getModelJson()));
         loadModel(reader.read(setting.getModelFileName()), true);
         if (model == null) throw new IOException("模型一致性检查未通过：" + spec.getId());
+        for (int i = 0; i < setting.getHitAreasCount(); i++) {
+            CubismId id = setting.getHitAreaId(i);
+            if (model.getDrawableIndex(id) < 0) continue;
+            (TouchHitGeometry.isHeadName(setting.getHitAreaName(i)) ? headAreas : otherAreas).add(id);
+        }
         if (model.getCanvasHeight() > 0f && model.getCanvasWidth() > 0f) {
             float rawAspect = model.getCanvasWidth() / model.getCanvasHeight();
             this.canvasAspect = Math.max(0.55f, Math.min(1.80f, rawAspect));
@@ -144,7 +156,8 @@ final class NativeCubismModel extends CubismUserModel {
                 motion.setFadeOutTime(0.5f);
                 if (isLocomotionName(group, motionFile)) locomotionMotions.add(motion);
                 if (group.equalsIgnoreCase("Idle")) idle.add(motion);
-                else tapMotions.add(motion);
+                else if (TouchHitGeometry.isHeadName(group)) headMotions.add(motion);
+                else if (!isLocomotionName(group, motionFile)) tapMotions.add(motion);
             }
         }
         setupRenderer(CubismRendererAndroid.create(width, height));
@@ -203,6 +216,56 @@ final class NativeCubismModel extends CubismUserModel {
             lastBodyTap = elapsed;
             triggerTapMotion();
         }
+        if (kind.equals("HEAD") && elapsed - lastHeadTap > 2f && !headMotions.isEmpty()) {
+            lastHeadTap = elapsed;
+            motionManager.startMotionPriority(headMotions.get(nextHead++ % headMotions.size()), 3);
+        }
+    }
+
+    String interact(float ndcX, float ndcY, boolean stroke) {
+        if (drawnMatrix == null || !Float.isFinite(ndcX) || !Float.isFinite(ndcY)
+            || Math.abs(ndcX) > 1f || Math.abs(ndcY) > 1f) return null;
+        float x = drawnMatrix.invertTransformX(ndcX);
+        float y = drawnMatrix.invertTransformY(ndcY);
+        String area = null;
+        // 显式头部优先，避免模型的全身 Body 命中框吞掉头部。
+        for (CubismId id : headAreas) if (hitArea(id, x, y)) { area = "HEAD"; break; }
+        if (area == null) {
+            float bottom = Float.POSITIVE_INFINITY, top = Float.NEGATIVE_INFINITY;
+            boolean visibleHit = false;
+            for (int i = 0; i < model.getDrawableCount(); i++) {
+                if (model.getDrawableOpacity(i) <= 0.01f || !model.getDrawableDynamicFlagIsVisible(i)) continue;
+                if (headAreas.contains(model.getDrawableId(i)) || otherAreas.contains(model.getDrawableId(i))) continue;
+                float[] vertices = model.getDrawableVertexPositions(i);
+                for (int v = 1; v < vertices.length; v += 2) {
+                    bottom = Math.min(bottom, vertices[v]); top = Math.max(top, vertices[v]);
+                }
+                visibleHit |= TouchHitGeometry.contains(vertices, model.getDrawableVertexIndices(i), x, y);
+            }
+            if (visibleHit) {
+                area = headAreas.isEmpty() ? TouchHitGeometry.fallback(y, bottom, top) : "BODY";
+            } else {
+                // 有效声明区域仍可包含透明触摸网格；未命中任何声明或可见网格的空白不互动。
+                for (CubismId id : otherAreas) if (hitArea(id, x, y)) { area = "BODY"; break; }
+            }
+        }
+        if (area == null) return null;
+        String kind = stroke ? "STROKE" : area;
+        react(kind);
+        return kind;
+    }
+
+    private boolean hitArea(CubismId id, float x, float y) {
+        int index = model.getDrawableIndex(id);
+        float[] vertices = model.getDrawableVertexPositions(index);
+        // 官方命中区域可能没有渲染三角形，按其声明网格包围盒匹配。
+        float left = Float.POSITIVE_INFINITY, right = Float.NEGATIVE_INFINITY;
+        float bottom = Float.POSITIVE_INFINITY, top = Float.NEGATIVE_INFINITY;
+        for (int i = 0; i + 1 < vertices.length; i += 2) {
+            left = Math.min(left, vertices[i]); right = Math.max(right, vertices[i]);
+            bottom = Math.min(bottom, vertices[i + 1]); top = Math.max(top, vertices[i + 1]);
+        }
+        return x >= left && x <= right && y >= bottom && y <= top;
     }
 
     void compactFraming(boolean enabled) { compactFraming = enabled; }
@@ -301,6 +364,7 @@ final class NativeCubismModel extends CubismUserModel {
             }
         }
         projection.multiplyByMatrix(modelMatrix);
+        drawnMatrix = projection;
         CubismRendererAndroid renderer = getRenderer();
         renderer.setMvpMatrix(projection);
         renderer.drawModel();
@@ -326,6 +390,8 @@ final class NativeCubismModel extends CubismUserModel {
         textures.clear();
         idle.clear();
         tapMotions.clear();
+        headMotions.clear();
         locomotionMotions.clear();
+        headAreas.clear(); otherAreas.clear(); drawnMatrix = null;
     }
 }

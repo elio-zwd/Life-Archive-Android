@@ -67,6 +67,7 @@ class CompanionOverlayService : Service() {
     private var lastInteraction = 0L
     private var lastReaction = 0L
     private var lastTouchBubble = 0L
+    private var lastTouchTrigger: CompanionTrigger? = null
     private var currentCue = ""
     private var orientation = Configuration.ORIENTATION_UNDEFINED
     private var roleBounds = Rect()
@@ -167,7 +168,7 @@ class CompanionOverlayService : Service() {
         val view = CompanionOverlayPanel(this); panel = view
         placeRole(OverlaySettings())
         view.model.onStatus = { if (it != null) bubble("形象暂时无法显示，可关闭后重试。") }
-        view.model.onTap = { react(CompanionTrigger.BODY) }
+        view.model.onInteraction = { react(CompanionTrigger.valueOf(it.name), animate = false) }
         view.model.onModelLoaded = { metrics ->
             modelMetrics = metrics
             val current = lastSettings ?: OverlaySettings()
@@ -184,10 +185,10 @@ class CompanionOverlayService : Service() {
                 if (x.isNaN()) view.model.followTouch(0f, 0f)
                 else {
                     view.model.followTouch(x / view.model.width.coerceAtLeast(1) * 2 - 1, 1 - y / view.model.height.coerceAtLeast(1) * 2)
-                    react(CompanionTrigger.STROKE)
+                    view.model.interactAt(x, y, stroke = true)
                 }
             },
-            tap = { y -> react(if (y < view.model.height * .36f) CompanionTrigger.HEAD else CompanionTrigger.BODY) },
+            tap = { x, y -> view.model.interactAt(x, y) },
             drag = { dx, dy ->
                 dragging = true
                 passthroughJob?.cancel()
@@ -201,6 +202,7 @@ class CompanionOverlayService : Service() {
                 scheduleAutoPassthrough()
                 dragStartX = params.x; dragStartY = params.y
             },
+            cancelled = { view.model.cancelInteraction() },
         )
         view.model.setOnTouchListener(gesture)
         try { wm.addView(view, params) } catch (_: Exception) { panel = null; view.release(); stopSelf(); return }
@@ -304,13 +306,13 @@ class CompanionOverlayService : Service() {
         shakeRegistered = false
     }
 
-    private fun react(trigger: CompanionTrigger) {
+    private fun react(trigger: CompanionTrigger, animate: Boolean = true) {
         val now = SystemClock.elapsedRealtime()
         if (now - lastReaction < 180) return
-        lastReaction = now; panel?.model?.react(trigger.name)
+        lastReaction = now; if (animate) panel?.model?.react(trigger.name)
         scheduleAutoPassthrough()
-        if (now - lastTouchBubble >= 12_000 && repository != null) {
-            lastTouchBubble = now; bubble(repository!!.localReaction(trigger).text)
+        if ((trigger != lastTouchTrigger || now - lastTouchBubble >= 3500) && repository != null) {
+            lastTouchTrigger = trigger; lastTouchBubble = now; bubble(repository!!.localReaction(trigger).text)
         }
     }
     private fun greet(trigger: CompanionTrigger) {

@@ -28,7 +28,7 @@ internal class CubismRenderThread {
         var height: Int,
         var modelSpec: Live2DModelSpec,
         val error: () -> Unit,
-        val ready: (Live2DModelMetrics) -> Unit,
+        val ready: (Live2DModelSpec, Live2DModelMetrics) -> Unit,
     ) {
         var surface: Surface? = null
         var egl = EGL14.EGL_NO_SURFACE
@@ -50,7 +50,7 @@ internal class CubismRenderThread {
         height: Int,
         modelSpec: Live2DModelSpec,
         error: () -> Unit,
-        ready: (Live2DModelMetrics) -> Unit,
+        ready: (Live2DModelSpec, Live2DModelMetrics) -> Unit,
     ) = handler.post {
         val window = Window(texture, assets, width.coerceAtLeast(1), height.coerceAtLeast(1), modelSpec, error, ready)
         window.session = RenderSession({ open(window) }, { release(window) })
@@ -72,7 +72,7 @@ internal class CubismRenderThread {
                         it.autoWalk(window.autoWalk)
                     }
                     window.model = created
-                    window.ready(created.metrics())
+                    window.ready(window.modelSpec, created.metrics())
                 }
             }
         }
@@ -111,6 +111,11 @@ internal class CubismRenderThread {
     }
     fun react(id: Any, kind: String) = handler.post {
         windows[id]?.let { window -> guarded(window) { window.model?.react(kind) } }
+    }
+    fun interact(id: Any, spec: Live2DModelSpec, x: Float, y: Float, stroke: Boolean, result: (String) -> Unit) = handler.post {
+        windows[id]?.let { window -> guarded(window) {
+            if (window.modelSpec == spec && window.session.opened) window.model?.interact(x, y, stroke)?.let(result)
+        } }
     }
     fun framing(id: Any, enabled: Boolean) = handler.post {
         windows[id]?.let { window -> window.compactFraming = enabled; window.model?.compactFraming(enabled) }
@@ -155,7 +160,7 @@ internal class CubismRenderThread {
                 it.autoWalk(window.autoWalk)
             }
             window.model = created
-            window.ready(created.metrics())
+            window.ready(window.modelSpec, created.metrics())
         } catch (error: Exception) { release(window); throw error }
         catch (error: LinkageError) { release(window); throw error }
     }

@@ -27,11 +27,13 @@ internal fun CompanionConversation(
     onCancel: () -> Unit,
     onRetry: (String) -> Unit,
     onRemember: (CompanionMessage) -> Unit,
-    avatar: @Composable (Modifier, () -> Unit) -> Unit,
+    avatar: @Composable (Modifier, (CompanionTrigger) -> Unit) -> Unit,
+    reaction: (CompanionTrigger) -> String = { "嗯，我在。" },
 ) {
     var collapsed by rememberSaveable { mutableStateOf(false) }
-    var touched by remember { mutableStateOf(false) }
-    LaunchedEffect(touched) { if (touched) { kotlinx.coroutines.delay(2500); touched = false } }
+    var touchText by remember { mutableStateOf<String?>(null) }
+    var touchEvent by remember { mutableIntStateOf(0) }
+    LaunchedEffect(touchEvent) { if (touchText != null) { kotlinx.coroutines.delay(3500); touchText = null } }
     val list = rememberLazyListState()
     LaunchedEffect(state.messages.lastOrNull()?.id, state.generating) {
         if (state.messages.isNotEmpty()) list.animateScrollToItem(state.messages.lastIndex)
@@ -46,10 +48,12 @@ internal fun CompanionConversation(
         val stageHeight = maxHeight * 0.68f
         val panelHeight = maxHeight * 0.48f
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(colors.surfaceContainerHigh, colors.surface)))) {
-            if (showStage) avatar(Modifier.fillMaxWidth().height(stageHeight).align(Alignment.TopCenter).testTag("pet-large-avatar")) { touched = true }
+            if (showStage) avatar(Modifier.fillMaxWidth().height(stageHeight).align(Alignment.TopCenter).testTag("pet-large-avatar")) {
+                touchText = reaction(it); touchEvent++
+            }
             Column(Modifier.fillMaxSize()) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (touched) "嗯，我在。" else "${currentModel.displayName} · Live2D", Modifier.weight(1f), style = MaterialTheme.typography.labelMedium)
+                    Text(touchText ?: "${currentModel.displayName} · Live2D", Modifier.weight(1f).testTag("pet-touch-feedback"), style = MaterialTheme.typography.labelMedium)
                     if (collapsed || stageFits) TextButton(onClick = { collapsed = !collapsed }, modifier = Modifier.testTag("pet-avatar-toggle")) { Text(if (collapsed) "展开形象" else "收起形象") }
                 }
                 if (showStage) Spacer(Modifier.weight(1f))
