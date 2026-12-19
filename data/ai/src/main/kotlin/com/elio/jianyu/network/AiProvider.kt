@@ -6,6 +6,7 @@ import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import com.elio.lifearchive.domain.ai.AiThinkingLevel
 
 class AiConfigurationRepository(context: Context) : AiConfiguration {
     private companion object {
@@ -88,6 +89,13 @@ fun AiModel.geminiInteractionThinkingLevel(requestedLevel: String): String {
     } else {
         requestedLevel
     }
+}
+
+/** 对话三档按原生能力区分；不改变正式执行已有的 high 字符串含义。 */
+fun AiModel.conversationThinkingLevel(level: AiThinkingLevel): String = when (level) {
+    AiThinkingLevel.MINIMAL -> if (provider == AiProvider.DEEPSEEK) "low" else geminiInteractionThinkingLevel("minimal")
+    AiThinkingLevel.MEDIUM -> if (provider == AiProvider.DEEPSEEK) "high" else geminiInteractionThinkingLevel("medium")
+    AiThinkingLevel.HIGH -> if (provider == AiProvider.DEEPSEEK) "max" else geminiInteractionThinkingLevel("high")
 }
 
 fun defaultModel(provider: AiProvider): AiModel = when (provider) {

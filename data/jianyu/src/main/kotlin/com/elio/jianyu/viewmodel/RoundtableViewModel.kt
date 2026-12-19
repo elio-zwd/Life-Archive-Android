@@ -51,6 +51,7 @@ import com.elio.jianyu.network.DeepSeekTransport
 import com.elio.jianyu.network.GeminiInteractionsTransport
 import com.elio.jianyu.network.InteractionGenerationConfig
 import com.elio.jianyu.network.geminiInteractionThinkingLevel
+import com.elio.jianyu.network.conversationThinkingLevel
 import com.elio.jianyu.network.Tool
 import com.elio.jianyu.network.CreateInteractionRequest
 import com.elio.jianyu.network.outputText
@@ -188,6 +189,7 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
         addSkillRolesToCurrentSessionAwaitImpl(skillIds, settleTimeoutMs)
 
     private val prefs = application.jianyuPreferences("roundtable_settings", android.content.Context.MODE_PRIVATE)
+    private val thinkingSettings = ConversationThinkingSettings(prefs)
     private val conversationPreferences = ConversationSessionPreferences(application)
 
     private var activeRoundtableJob: Job? = null
@@ -302,13 +304,10 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
         prefs.edit().putString("search_mode", mode.name).apply()
     }
 
-    private val _thinkingIntensity = MutableStateFlow("标准")
-    override val thinkingIntensity: StateFlow<String> = _thinkingIntensity.asStateFlow()
+    override val thinkingIntensity: StateFlow<String> = thinkingSettings.state
 
     override fun setThinkingIntensity(intensity: String) {
-        val normalized = intensity.takeIf { it in setOf("极简", "标准", "深度") } ?: "标准"
-        _thinkingIntensity.value = normalized
-        prefs.edit().putString("thinking_intensity", normalized).apply()
+        thinkingSettings.select(intensity)
     }
 
     /** 删除开始前终止仍可能写入会话或消息的长任务。 */
@@ -338,7 +337,7 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
         _isAutoNextEnabled.value = true
         _isSemanticRoutingEnabled.value = false
         _searchMode.value = SearchMode.AUTO
-        _thinkingIntensity.value = "标准"
+        thinkingSettings.reload()
         _archivedSessionIds.value = emptySet()
         _currentSessionId.value = null
         _currentSession.value = null
@@ -532,9 +531,6 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
         } catch (_: Exception) {
             SearchMode.AUTO
         }
-        _thinkingIntensity.value = prefs.getString("thinking_intensity", "标准")
-            ?.takeIf { it in setOf("极简", "标准", "深度") }
-            ?: "标准"
 
         ensureCoreCharactersExist()
     }
@@ -896,7 +892,8 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
             _isRoundtableRunning.value = true
             _retryableRoundtableState.value = null
             try {
-                lifeTurnRunner.send(question, character)
+                lifeTurnRunner.send(question, character,
+                    currentCoroutineContext()[RoleAnswerOptions]?.thinking ?: thinkingIntensity.value)
             } catch (cancelled: CancellationException) {
                 _errorMessage.value = "已停止本轮生成。"
                 throw cancelled
@@ -1148,7 +1145,7 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
         val charactersById = charRepo.allCharacters.first().associateBy(Character::id)
         val targetCharacters = targetCharacterIds.mapNotNull(charactersById::get)
         val appContext = getApplication<Application>().applicationContext
-        val thinking = currentCoroutineContext()[RoleAnswerOptions]?.thinking ?: _thinkingIntensity.value
+        val thinking = currentCoroutineContext()[RoleAnswerOptions]?.thinking ?: thinkingIntensity.value
         val thinkingDirectiveLength = thinkingIntensityDirective(thinking).length
         val skillPromptCharacters = targetCharacters.associate { character ->
             character.id to (
@@ -1549,7 +1546,7 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
 
         val snapshot = RoleAnswerOptions(
             model = AiManager.configuration(getApplication()).configuration.value.modelFor(AiUseCase.ROUNDTABLE_ANSWER),
-            thinking = _thinkingIntensity.value,
+            thinking = thinkingIntensity.value,
             search = _searchMode.value,
             retrieval = AppPreferences.state.value.skillRetrievalMode,
         )
@@ -2077,7 +2074,7 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
         val olderBudget = minOf(capacity - recent.length - knowledge.text.length, RoleConversationHistory.MAX_CHARACTERS - recent.length)
         val userContent = history.olderWithin(olderBudget) + recent + "\n\n" + promptWithContext
         val referencesText = fixedInstruction + knowledge.text
-        val thinkingLevel = roundtableThinkingLevel(options.thinking)
+        val thinkingLevel = roundtableThinkingLevel(options.thinking, model)
         val started: suspend () -> Unit = {
             onAttemptStarted()
             _skillSourcesByMessage.update { existing ->
@@ -2169,11 +2166,7 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
         return result
     }
 
-    private fun thinkingIntensityDirective(intensity: String): String = when (intensity) {
-        "极简" -> "优先直接结论与必要依据，保持简洁，不展开次要分支。"
-        "深度" -> "充分检查关键假设、证据、适用条件与风险，再给出结构化结论。"
-        else -> "给出清晰结论、核心依据、主要条件与可执行下一步。"
-    }
+    private fun thinkingIntensityDirective(intensity: String): String = ConversationThinkingIntensity.fromLabel(intensity).directive
 
     override fun applyCharacterGroup(group: com.elio.jianyu.domain.CharacterGroup) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -2279,11 +2272,8 @@ class RoundtableViewModel(application: Application, internal val appRuntime: Jia
         version == sessionNavigationVersion && _currentSessionId.value == sessionId
 }
 
-internal fun roundtableThinkingLevel(intensity: String): String = when (intensity) {
-    "极简" -> "minimal"
-    "深度" -> "high"
-    else -> "medium"
-}
+internal fun roundtableThinkingLevel(intensity: String, model: AiModel): String =
+    model.conversationThinkingLevel(ConversationThinkingIntensity.fromLabel(intensity).level)
 
 /** 点名回复只能落到当前会话阵容；未点名时保持阵容顺序并去重。 */
 internal fun resolveRequestedSkillRoleIds(

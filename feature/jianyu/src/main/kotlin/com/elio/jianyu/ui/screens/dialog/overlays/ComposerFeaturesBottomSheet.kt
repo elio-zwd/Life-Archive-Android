@@ -35,6 +35,7 @@ import com.elio.jianyu.ui.screens.dialog.DialogEvent
 import com.elio.jianyu.ui.screens.dialog.DialogIcons
 import com.elio.jianyu.ui.screens.dialog.DialogOverlayType
 import com.elio.jianyu.ui.screens.dialog.DialogTokens
+import com.elio.jianyu.viewmodel.ConversationThinkingIntensity
 
 /**
  * 输入区「+」二级功能 Bottom Sheet
@@ -119,13 +120,15 @@ fun ComposerFeaturesBottomSheet(
                     trailingText = thinkingIntensity,
                     trailingTextColor = DialogTokens.TextSecondary,
                     onClick = {
-                        val next = when (thinkingIntensity) {
-                            "极简" -> "标准"
-                            "标准" -> "深度"
-                            else -> "极简"
-                        }
+                        val next = ConversationThinkingIntensity.fromLabel(thinkingIntensity).next().label
                         onEvent(DialogEvent.SelectThinkingIntensity(next))
                     },
+                )
+                Text(
+                    text = "用于下一次角色回答和 Life 资料回答，按模型支持的档位换算；标题与检索策略独立。",
+                    modifier = Modifier.padding(start = 42.dp, end = 8.dp, bottom = 10.dp),
+                    color = DialogTokens.TextTertiary,
+                    fontSize = 12.sp,
                 )
                 HorizontalDivider(color = DialogTokens.NeutralBorder)
 

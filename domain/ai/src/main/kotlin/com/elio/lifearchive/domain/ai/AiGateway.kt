@@ -8,6 +8,8 @@ data class AiRequestId(val business: String, val session: String, val operation:
     init { require(business.isNotBlank() && session.isNotBlank() && operation.isNotBlank()) }
 }
 enum class AiRole { USER, ASSISTANT }
+/** 调用方明确选择的相对思考档位；提供商适配负责合法参数换算。 */
+enum class AiThinkingLevel { MINIMAL, MEDIUM, HIGH }
 data class AiMessage(val role: AiRole, val text: String)
 data class AiRequest(
     val id: AiRequestId,
@@ -15,6 +17,7 @@ data class AiRequest(
     val instruction: String,
     val messages: List<AiMessage>,
     val confirmedModel: AiModel? = null,
+    val thinkingLevel: AiThinkingLevel? = null,
 )
 sealed interface AiEvent {
     data class Text(val text: String) : AiEvent

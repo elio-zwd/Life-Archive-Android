@@ -16,6 +16,7 @@ import com.elio.jianyu.roundtable.TranscriptBuilder
 import com.elio.lifearchive.domain.ai.AiEvent
 import com.elio.lifearchive.domain.ai.AiGateway
 import com.elio.lifearchive.domain.ai.AiRequest
+import com.elio.lifearchive.domain.ai.AiThinkingLevel
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
@@ -60,6 +61,7 @@ class LifeKnowledgeTurnTest {
 
             val outgoing = captured.single()
             assertEquals(AiModel.GEMINI_35_FLASH, outgoing.confirmedModel)
+            assertEquals(AiThinkingLevel.MEDIUM, outgoing.thinkingLevel)
             val payload = Json.parseToJsonElement(outgoing.messages.single().text).jsonObject
             assertEquals(setOf("question", "sources"), payload.keys)
             assertEquals("单轮问题", payload.getValue("question").jsonPrimitive.content)
@@ -86,6 +88,24 @@ class LifeKnowledgeTurnTest {
         } finally {
             db.close()
         }
+    }
+
+    @Test fun eachLifeTurnCarriesTheSelectedIntensityAndItsMatchingAnswerDirective() = runBlocking {
+        val db = database()
+        try {
+            val session = db.chatDao().insertSession(ChatSession(title = "强度测试"))
+            val captured = mutableListOf<AiRequest>()
+            val runner = LifeKnowledgeTurnRunner(db.lifeKnowledgeTurnDao(), AiGateway { outgoing ->
+                captured += outgoing
+                flowOf(AiEvent.Complete("合成回答"))
+            })
+            for (intensity in ConversationThinkingIntensity.entries) {
+                runner.send(request(session), character, intensity.label)
+                assertEquals(intensity.level, captured.last().thinkingLevel)
+                assertTrue(captured.last().instruction.contains(intensity.directive))
+            }
+            assertEquals(listOf(AiThinkingLevel.MINIMAL, AiThinkingLevel.MEDIUM, AiThinkingLevel.HIGH), captured.map { it.thinkingLevel })
+        } finally { db.close() }
     }
 
     @Test fun cancellationLeavesOnlyTheLocalInterruptedTurn() = runBlocking {

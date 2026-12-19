@@ -63,6 +63,10 @@ internal fun deepSeekThinkingConfiguration(thinkingLevel: String?): DeepSeekThin
             thinking = DeepSeekThinking(type = "enabled"),
             reasoningEffort = "high",
         )
+        "max" -> DeepSeekThinkingConfiguration(
+            thinking = DeepSeekThinking(type = "enabled"),
+            reasoningEffort = "max",
+        )
         else -> throw IllegalArgumentException("DeepSeek 不支持思考档位：$thinkingLevel")
     }
 

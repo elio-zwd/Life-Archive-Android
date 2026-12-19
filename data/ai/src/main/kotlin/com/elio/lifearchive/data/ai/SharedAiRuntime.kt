@@ -153,6 +153,9 @@ internal fun textDelta(provider: AiProvider, event: JsonObject): String = when (
 }
 
 internal fun createTextRequest(request: AiRequest, model: AiModel, secret: String): Request {
+    val thinkingLevel = request.thinkingLevel
+    // 显式思考的资料回答需给思考和正文共同留出预算；旧短句调用保持原上限。
+    val outputLimit = if (thinkingLevel == null) 2048 else 8192
     val body = buildJsonObject {
         if (model.provider == AiProvider.GEMINI) {
             putJsonObject("systemInstruction") { putJsonArray("parts") { add(buildJsonObject { put("text", request.instruction) }) } }
@@ -161,15 +164,29 @@ internal fun createTextRequest(request: AiRequest, model: AiModel, secret: Strin
                 putJsonArray("parts") { add(buildJsonObject { put("text", message.text) }) }
             }) } }
             putJsonObject("generationConfig") {
-                put("maxOutputTokens", 2048)
-                if (model == AiModel.GEMINI_4_HYDROGEN) {
+                put("maxOutputTokens", outputLimit)
+                if (thinkingLevel != null) {
+                    putJsonObject("thinkingConfig") {
+                        if (model == AiModel.GEMINI_25_FLASH_LITE) {
+                            put("thinkingBudget", when (thinkingLevel) {
+                                AiThinkingLevel.MINIMAL -> 512
+                                AiThinkingLevel.MEDIUM -> 2048
+                                AiThinkingLevel.HIGH -> 4096
+                            })
+                        } else {
+                            // 2.5 Flash 旧 ID 已路由到 3.5 Flash Lite，使用 level 兼容档位。
+                            put("thinkingLevel", model.conversationThinkingLevel(thinkingLevel).uppercase(java.util.Locale.ROOT))
+                        }
+                    }
+                } else if (model == AiModel.GEMINI_4_HYDROGEN) {
                     // Hydrogen 默认使用高思考档。短答复的令牌预算也包含思考令牌。
                     putJsonObject("thinkingConfig") { put("thinkingLevel", "LOW") }
                 }
             }
         } else {
-            put("model", model.modelId); put("stream", true); put("max_tokens", 2048)
-            putJsonObject("thinking") { put("type", "disabled") }
+            put("model", model.modelId); put("stream", true); put("max_tokens", outputLimit)
+            putJsonObject("thinking") { put("type", if (thinkingLevel == null) "disabled" else "enabled") }
+            thinkingLevel?.let { put("reasoning_effort", model.conversationThinkingLevel(it)) }
             putJsonArray("messages") {
                 add(buildJsonObject { put("role", "system"); put("content", request.instruction) })
                 request.messages.forEach { message -> add(buildJsonObject {
