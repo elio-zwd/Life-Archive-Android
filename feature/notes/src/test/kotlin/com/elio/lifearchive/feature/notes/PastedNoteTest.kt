@@ -71,10 +71,24 @@ class PastedNoteTest {
             assertFalse(name.contains('/'))
             assertFalse(name.contains('\\'))
         }
-        val folder = "甲".repeat(110) + "/" + "乙".repeat(110)
+        val folder = "甲".repeat(80) + "/" + "乙".repeat(80)
         val name = pastedFileName("长标题".repeat(100), folder, " (10)")
         assertTrue(LibraryPath.isValid("$folder/$name.md"))
         assertTrue(name.endsWith(" (10)"))
+        assertNull(LibraryPath.writeError("$folder/$name.md"))
+    }
+
+    @Test fun longYamlTitleAndBodyRemainWholeWhileOnlyTheGeneratedNameIsShortened() {
+        val title = "中".repeat(100)
+        val raw = "\uFEFF---\r\ntitle: $title\r\nunknown: 保持原样\r\n---\r\n# 独立正文标题😀\r\n\r\n正文**原样**\r\n"
+        val parsed = parsePastedNote(raw, "待整理")
+        assertEquals(raw, parsed.body)
+        assertEquals(title, DocumentAnalyzer.analyze(parsed.body).title)
+        assertTrue(parsed.name.length < title.length)
+        for (index in 0..100) {
+            val name = fitPastedFileName(parsed.name, "待整理", if (index == 0) "" else " ($index)")
+            assertNull(LibraryPath.writeError("待整理/$name.md"))
+        }
     }
 
     @Test fun defaultsContainSaveContractAndMarkingRulesForEveryType() {

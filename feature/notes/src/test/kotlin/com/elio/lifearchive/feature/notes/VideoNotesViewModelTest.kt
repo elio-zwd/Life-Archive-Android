@@ -22,6 +22,45 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28])
 class VideoNotesViewModelTest {
+    @Test fun longTitlesAndConflictSuffixesUseByteSafeNamesWithoutChangingPastedContent() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        try {
+            for (capture in listOf(false, true)) {
+                val repo = FakeNotes().apply { conflicts = 2 }
+                val model = VideoNotesViewModel(repo, FakePreferences(), "学习研究", captureOnly = capture)
+                try {
+                    runCurrent()
+                    val title = "中".repeat(100)
+                    val raw = "---\r\ntitle: $title\r\nunknown: 原样\r\n---\r\n正文😀\r\n"
+                    model.paste(raw)
+                    model.create(); runCurrent()
+                    assertEquals(3, repo.creates.size)
+                    assertEquals(3, repo.creates.map { it.first }.distinct().size)
+                    repo.creates.forEach { (path, body) ->
+                        assertNull(path, LibraryPath.writeError(path))
+                        assertEquals(raw, body.text)
+                    }
+                    assertTrue(repo.creates.last().first.endsWith(" (2).md"))
+                } finally { model.viewModelScope.cancel() }
+            }
+        } finally { Dispatchers.resetMain() }
+    }
+
+    @Test fun anOverlongManualNameFailsClearlyWithoutTruncatingItOrSubmittingAnyWrite() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val repo = FakeNotes()
+        val model = VideoNotesViewModel(repo, FakePreferences(), null, captureOnly = true)
+        try {
+            runCurrent()
+            val raw = "---\ntitle: 原标题\n---\n原正文"
+            val manual = "中".repeat(100)
+            model.body(raw); model.name(manual); model.create(); runCurrent()
+            assertTrue(repo.creates.isEmpty())
+            assertTrue(model.state.value.error!!.contains("255"))
+            assertEquals(manual, model.state.value.name)
+            assertEquals(raw, model.state.value.body)
+        } finally { model.viewModelScope.cancel(); Dispatchers.resetMain() }
+    }
     @Test fun linkPreviewCancelAndApplyNeverCreatesNotesAndMultipleLinksRequireSelection() = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         val repo = FakeNotes(); val model = VideoNotesViewModel(repo, FakePreferences(), null, captureOnly = true)

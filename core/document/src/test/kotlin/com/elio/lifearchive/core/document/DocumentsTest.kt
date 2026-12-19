@@ -4,6 +4,29 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DocumentsTest {
+    @Test fun newWritesCountUtf8BytesWithoutInvalidatingHistoricalPathValues() {
+        val historical = "中".repeat(100) + ".md"
+        assertEquals(historical, LibraryPath(historical).value)
+        assertTrue(LibraryPath.writeError(historical)!!.contains("255"))
+        assertNull(LibraryPath.writeError("中".repeat(84) + ".md"))
+        assertNotNull(LibraryPath.writeError("中".repeat(85) + ".md"))
+        assertNotNull(LibraryPath.writeError("目录/\uD800.md"))
+        assertNotNull(LibraryPath.writeError("\uDC00.md"))
+    }
+
+    @Test fun generatedNamesReserveExtensionAndEveryCollisionSuffixWithoutSplittingUnicode() {
+        val folder = "甲".repeat(80) + "/" + "乙".repeat(60)
+        for (name in listOf("中".repeat(100), "😀".repeat(100), "e\u0301界😀".repeat(80), "CON", "末尾. ")) {
+            for (suffix in listOf("", " (1)", " (10)", " (1000)")) {
+                val stem = LibraryPath.fitMarkdownStem(name, folder, suffix)
+                val path = "$folder/$stem.md"
+                assertNull(path, LibraryPath.writeError(path))
+                assertTrue(stem.endsWith(suffix))
+                assertTrue((stem + ".md").toByteArray(Charsets.UTF_8).size <= 255)
+                RawDocument(stem).utf8()
+            }
+        }
+    }
     @Test fun preservesBomNewlinesAndUnknownSyntax() {
         val bytes = "\uFEFF---\r\nunknown: [未识别, 42]\r\n---\r\n![[附件.pdf#page=2]]\n%% untouched %%".toByteArray()
         assertArrayEquals(bytes, RawDocument.fromUtf8(bytes).utf8())

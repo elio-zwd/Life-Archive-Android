@@ -500,7 +500,7 @@ class LibraryStorageTest {
     @Test fun malformedUtf8AndTraversalAreRejectedBeforeLibraryChanges() = runBlocking {
         open(temp.newFolder()).use { storage ->
             assertTrue(storage.library.prepareImport(listOf(ImportEntry("坏.md") { byteArrayOf(0xc3.toByte(), 0x28).inputStream() }), "导入") is NoteResult.StorageFailure)
-            assertTrue(storage.library.prepareImport(listOf(ImportEntry("../越界.md") { "数据".byteInputStream() }), "导入") is NoteResult.StorageFailure)
+            assertTrue(storage.library.prepareImport(listOf(ImportEntry("../越界.md") { "数据".byteInputStream() }), "导入") is NoteResult.InvalidPath)
             assertTrue((storage.library.query() as NoteResult.Success).value.notes.isEmpty())
         }
     }

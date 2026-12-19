@@ -159,13 +159,52 @@ class NotesStorage private constructor(
             check(batchJournal.delete())
         }
         if (!journal.exists()) return
-        val operation = json.decodeFromString<SaveRecord>(journal.readText())
-        val record = operation.note
-        val target = safeFile(documents, LibraryPath(record.path))
+        var operation = json.decodeFromString<SaveRecord>(journal.readText())
+        var record = operation.note
+        var target = safeFile(documents, LibraryPath(record.path))
         val temp = pending(record)
+        val previous = state.notes().find(record.id)
+        // save 日志只提交原路径上的保存；改名/移动由 batch 日志协调，不能据此遗弃原文件。
+        check(previous == null || previous.path == record.path && previous.deleted == null) {
+            "待写路径与已登记笔记不一致，既有笔记、待写正文与日志均已保留"
+        }
+        check(record.pathKey == LibraryPath(record.path).collisionKey) { "待写路径标识不一致，保存现场已保留" }
+        val registered = state.notes().all()
+        // 内容相同不代表身份相同；即使文件不存在，也须防止 Room 的唯一 pathKey 替换另一篇笔记。
+        val ownedByAnother = registered.any { it.id != record.id &&
+            (it.pathKey == record.pathKey || it.deleted == null && LibraryPath.conflicts(record.path, listOf(it.path))) }
+        val targetMatches = target.isFile && digest(target.readBytes()) == record.hash
+        val unsafePath = LibraryPath.writeError(record.path)
+        if (unsafePath != null || ownedByAnother || previous == null && target.exists() && !targetMatches) {
+            check(previous == null) { "待写路径无法安全恢复：$unsafePath；既有笔记与待写正文均已保留" }
+            check(temp.isFile && digest(temp.readBytes()) == record.hash) { "保存记录缺少完整正文，需恢复" }
+            require(record.deleted == null && record.path.endsWith(".md", true) && NoteIdentity.valid(record.id))
+            val folder = record.path.substringBeforeLast('/', "").takeIf { it.isNotEmpty() }
+            val base = record.path.substringAfterLast('/').dropLast(3)
+            val occupied = registered.filter { it.deleted == null }.map { it.path } + attachmentPaths() +
+                state.notes().folders().map { "${it.path}/.folder" }
+            val recoveredPath = (0..1000).firstNotNullOfOrNull { index ->
+                val suffix = " (恢复-${record.id.take(8)}${if (index == 0) "" else "-$index"})"
+                val name = LibraryPath.fitMarkdownStem(base, folder, suffix)
+                val candidate = (folder?.let { "$it/" } ?: "") + "$name.md"
+                candidate.takeIf { !LibraryPath.conflicts(it, occupied) && !safeFile(documents, LibraryPath(it)).exists() }
+            } ?: error("待写正文已保留，但无法找到不冲突的恢复名称")
+            record = record.copy(path = recoveredPath, pathKey = LibraryPath(recoveredPath).collisionKey)
+            // 同目录及同一 ID 使 pending 的位置保持不变；先持久化新目标，再移动唯一正文。
+            check(pending(record).canonicalPath == temp.canonicalPath)
+            operation = operation.copy(note = record)
+            atomicWrite(journal, json.encodeToString(operation).toByteArray())
+            fault("recovery-path")
+            target = safeFile(documents, LibraryPath(record.path))
+        }
         if (!target.isFile || digest(target.readBytes()) != record.hash) {
             check(temp.isFile && digest(temp.readBytes()) == record.hash) { "保存记录缺少完整正文，需恢复" }
+            // 新建恢复不覆盖同名文件；旧保存也只替换仍与原已提交版本一致的正文。
+            check(!target.exists() || previous != null && previous.path == record.path && target.isFile && digest(target.readBytes()) == previous.hash) {
+                "恢复目标已有其他内容，既有文件与待写正文均已保留"
+            }
             Files.move(temp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            fault("recovery-file")
         }
         state.notes().put(record.copy(indexPending = true))
         ensureTopic(NoteOrganization.placement(record.path).topic)
@@ -201,6 +240,7 @@ class NotesStorage private constructor(
     }
 
     private suspend fun commit(record: NoteRecord, document: RawDocument, draftRevision: Long?, inputHash: String? = null): NoteResult<NoteSnapshot> {
+        LibraryPath.writeError(record.path)?.let { return NoteResult.InvalidPath(it) }
         val target = safeFile(documents, LibraryPath(record.path))
         check(target.parentFile!!.isDirectory || target.parentFile!!.mkdirs())
         val temp = pending(record)
@@ -317,6 +357,7 @@ class NotesStorage private constructor(
             val entry = desired ?: expected ?: error("空变更")
             require(entry.kind in setOf("note", "attachment", "folder"))
             require(expected == null || expected.key == entry.key)
+            desired?.let { LibraryPath.writeError(it.path)?.let { reason -> return@access NoteResult.InvalidPath(reason) } }
             listOfNotNull(expected, desired).forEach { require(isSyncPath(it.path)) { "非法或保留路径" } }
             val inventory = syncMetadata()
             require(inventory.issues.none { it.key == entry.key || it.path == entry.path || it.path == expected?.path }) { "笔记身份异常" }
@@ -491,6 +532,7 @@ class NotesStorage private constructor(
         }
         private suspend fun createDocument(path: String, document: RawDocument, id: String = UUID.randomUUID().toString()): NoteResult<NoteSnapshot> {
             if (!LibraryPath.isValid(path) || !path.endsWith(".md", true)) return NoteResult.InvalidPath("需要跨平台合法的 .md 相对路径")
+            LibraryPath.writeError(path)?.let { return NoteResult.InvalidPath(it) }
             val valid = LibraryPath(path)
             if (LibraryPath.conflicts(path, state.notes().all().filter { it.deleted == null }.map { it.path } + attachmentPaths() + state.notes().folders().map { "${it.path}/.folder" }) || safeFile(documents, valid).exists()) return NoteResult.PathConflict
             val now = System.currentTimeMillis()
@@ -593,6 +635,7 @@ class NotesStorage private constructor(
 
         override suspend fun importAttachment(path: String, input: InputStream): NoteResult<LibraryPath> = access {
             if (!LibraryPath.isValid(path) || path.endsWith(".md", true)) return@access NoteResult.InvalidPath("非法附件路径；Markdown 请使用笔记导入")
+            LibraryPath.writeError(path)?.let { return@access NoteResult.InvalidPath(it) }
             val valid = LibraryPath(path)
             if (LibraryPath.conflicts(path, attachmentPaths() + state.notes().all().filter { it.deleted == null }.map { it.path } + state.notes().folders().map { "${it.path}/.folder" })) return@access NoteResult.PathConflict
             val target = safeFile(attachments, valid)
@@ -708,6 +751,11 @@ class NotesStorage private constructor(
         }
     }
     private suspend fun relocateAll(mapping: Map<String, String>, folderMap: ((String) -> String)? = null, transform: (NoteId, String) -> String = { _, text -> text }, confirmedTimes: Set<NoteId> = emptySet(), topicRename: Pair<String, String>? = null): NoteResult<Unit> {
+        mapping.values.forEach { LibraryPath.writeError(it)?.let { reason -> return NoteResult.InvalidPath(reason) } }
+        if (folderMap != null) state.notes().folders().forEach { folder ->
+            val changed = folderMap(folder.path)
+            if (changed != folder.path) LibraryPath.writeError(changed)?.let { return NoteResult.InvalidPath(it) }
+        }
         val records = state.notes().all().filter { it.deleted == null }
         val attachmentNames = attachmentPaths()
         val paths = records.map { it.path } + attachmentNames
@@ -734,6 +782,7 @@ class NotesStorage private constructor(
                 record to Pair(path, RawDocument(rewritten))
             }
         }
+        updates.forEach { (_, change) -> LibraryPath.writeError(change.first)?.let { return NoteResult.InvalidPath(it) } }
         return batch {
             val staged = updates.map { (old, change) -> Triple(old, change, documentFile(old)) }
             staged.forEach { (old, change, _) ->
@@ -1388,6 +1437,7 @@ class NotesStorage private constructor(
         }
         override suspend fun createFolder(path: String): NoteResult<Unit> = access {
             if (!LibraryPath.isValid(path)) return@access NoteResult.InvalidPath("非法笔记本名称")
+            LibraryPath.writeError(path)?.let { return@access NoteResult.InvalidPath(it) }
             val existingFolders = state.notes().folders().map { it.path }
             val existing = existingFolders.map { "$it/.folder" } + state.notes().all().filter { it.deleted == null }.map { it.path } + attachmentPaths()
             if (existingFolders.any { it.equals(path, true) } || LibraryPath.conflicts("$path/.folder", existing)) return@access NoteResult.PathConflict
@@ -1398,6 +1448,7 @@ class NotesStorage private constructor(
         }
         override suspend fun relocateFolder(from: String, to: String): NoteResult<Unit> = access {
             require(LibraryPath.isValid(from) && LibraryPath.isValid(to) && !to.startsWith("$from/")) { "非法目标目录" }
+            LibraryPath.writeError(to)?.let { return@access NoteResult.InvalidPath(it) }
             val paths = state.notes().all().filter { it.deleted == null }.map { it.path } + attachmentPaths()
             require(paths.any { it.startsWith("$from/") } || state.notes().folders().any { it.path == from || it.path.startsWith("$from/") }) { "笔记本不存在" }
             require(state.notes().folders().none { (it.path == to || it.path.startsWith("$to/")) && !it.path.startsWith("$from/") && it.path != from }) { "目标笔记本已存在" }
@@ -1440,6 +1491,7 @@ class NotesStorage private constructor(
             if (record.deleted != null) return@access NoteResult.NotFound
             if (record.version != expected.value) return@access NoteResult.Conflict(DocumentVersion(record.version))
             if (!LibraryPath.isValid(path) || !path.endsWith(".md", true)) return@access NoteResult.InvalidPath("需要合法 .md 路径")
+            LibraryPath.writeError(path)?.let { return@access NoteResult.InvalidPath(it) }
             relocateAll(mapOf(record.path to path))
         }
         override suspend fun trash(id: NoteId, expected: DocumentVersion): NoteResult<Unit> = access {
@@ -1459,6 +1511,7 @@ class NotesStorage private constructor(
             require(record.deleted != null) { "笔记不在回收站" }
             val target = path ?: record.path
             if (!LibraryPath.isValid(target) || !target.endsWith(".md", true)) return@access NoteResult.InvalidPath("非法恢复路径")
+            LibraryPath.writeError(target)?.let { return@access NoteResult.InvalidPath(it) }
             val activePaths = state.notes().all().filter { it.deleted == null }.map { it.path } + attachmentPaths()
             if (LibraryPath.conflicts(target, activePaths + state.notes().folders().map { "${it.path}/.folder" })) return@access NoteResult.PathConflict
             val source = RawDocument.fromUtf8(documentFile(record).readBytes())
@@ -1520,6 +1573,11 @@ class NotesStorage private constructor(
         }
         override suspend fun prepareImport(entries: List<ImportEntry>, folder: String): NoteResult<PreparedImport> = access {
             require(entries.isNotEmpty() && entries.size <= 20000 && LibraryPath.isValid(folder)) { "请选择有效资料与目标笔记本" }
+            LibraryPath.writeError(folder)?.let { return@access NoteResult.InvalidPath(it) }
+            entries.forEach { entry ->
+                LibraryPath.writeError(entry.path)?.let { return@access NoteResult.InvalidPath(it) }
+                LibraryPath.writeError("$folder/${entry.path}")?.let { return@access NoteResult.InvalidPath(it) }
+            }
             val token = UUID.randomUUID().toString(); val directory = importDirectory(token).also { check(it.mkdirs()) }
             try {
                 val paths = mutableListOf<String>(); var bytes = 0L
@@ -1541,9 +1599,11 @@ class NotesStorage private constructor(
             val directory = importDirectory(prepared.token)
             val manifest = json.decodeFromString<ImportManifest>(File(directory, "manifest.json").readText())
             require(manifest.folder == prepared.folder && LibraryPath.isValid(manifest.folder))
+            LibraryPath.writeError(manifest.folder)?.let { return@access NoteResult.InvalidPath(it) }
             val existing = state.notes().all().filter { it.deleted == null }.map { it.path } + attachmentPaths() + state.notes().folders().map { it.path }
             require(existing.none { it.equals(manifest.folder, true) || it.startsWith(manifest.folder + "/", true) }) { "目标目录已存在，请换一个导入目录" }
             val mapping = manifest.paths.associateWith { "${manifest.folder}/$it" }
+            mapping.values.forEach { path -> LibraryPath.writeError(path)?.let { return@access NoteResult.InvalidPath(it) } }
             validateNamespace(state.notes().all().filter { it.deleted == null }.map { it.path } + attachmentPaths() + mapping.values, state.notes().folders().map { it.path } + manifest.folder)
             val result = batch {
                 manifest.paths.forEachIndexed { index, path ->

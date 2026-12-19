@@ -38,7 +38,10 @@ class StorageGate {
 /** 同目录原子替换。失败时保留旧目标；不退化为先删目标再重命名。 */
 fun atomicWrite(target: File, bytes: ByteArray) {
     check(target.parentFile!!.isDirectory || target.parentFile!!.mkdirs())
-    val temp = File(target.parentFile, ".${target.name}.pending")
-    FileOutputStream(temp).use { out -> out.write(bytes); out.fd.sync() }
-    Files.move(temp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    // 临时名不拼接目标名，避免合法的 255 字节文件名因 .pending 再次超限；独占创建也不覆盖同名用户文件。
+    val temp = Files.createTempFile(target.parentFile!!.toPath(), ".atomic-", ".pending").toFile()
+    try {
+        FileOutputStream(temp).use { out -> out.write(bytes); out.fd.sync() }
+        Files.move(temp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    } finally { if (temp.exists()) temp.delete() }
 }

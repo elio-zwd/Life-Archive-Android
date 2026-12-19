@@ -50,16 +50,8 @@ internal fun pastedFileName(title: String, folder: String?, suffix: String = "")
 }
 
 /** 文件名一经用户编辑，不再按 Markdown 清理；添加后缀时仅裁剪到可用路径长度。 */
-internal fun fitPastedFileName(name: String, folder: String?, suffix: String = ""): String {
-    val limit = minOf(117, 240 - (folder?.length?.plus(1) ?: 0) - 3) - suffix.length
-    require(limit >= 1) { "当前笔记本路径过长，无法创建笔记" }
-    var base = name
-    if (!LibraryPath.isValid(base.take(limit) + suffix + ".md")) base = "笔记-$base"
-    // 不在 UTF-16 代理对中间截断，避免损坏 emoji 的 UTF-8 写入。
-    base = base.take(limit).trimEnd(' ', '.')
-    if (base.lastOrNull()?.isHighSurrogate() == true) base = base.dropLast(1)
-    return base.ifBlank { "记" } + suffix
-}
+internal fun fitPastedFileName(name: String, folder: String?, suffix: String = ""): String =
+    LibraryPath.fitMarkdownStem(name, folder, suffix)
 
 private fun unwrapMarkdown(text: String): String {
     val match = Regex("\\A\\s*(`{3,}|~{3,})(?:markdown|md)[ \\t]*\\r?\\n([\\s\\S]*)\\r?\\n\\1[ \\t]*\\s*\\z", RegexOption.IGNORE_CASE).matchEntire(text)

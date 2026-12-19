@@ -289,6 +289,7 @@ class VideoNotesViewModel(
             error("笔记名不能为空，且不能包含路径、非法字符、保留名或尾随空格/点")
             return
         }
+        if (manualName) LibraryPath.writeError("${targetFolder()}/${current.name}.md")?.let { error(it); return }
         mutableState.value = current.copy(savingNote = true, message = null, error = null)
         viewModelScope.launch {
             try {
